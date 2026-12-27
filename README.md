@@ -5,7 +5,21 @@
 Terminals for CLI agents on one side, git review on the other. This is [sidebench](https://github.com/shivankkunwar/sidebench)
 written again in [Blood](https://blood-lang.org): one native program, no browser inside.
 
-**Status:** new. Tested end to end on Linux. Windows and macOS builds run in CI.
+**Status:** new. 85 tests and 35 end-to-end scenarios pass on Windows, macOS and Linux. Not yet tried on many real PCs, and
+the builds are not code-signed.
+
+## Numbers
+
+Both apps on the same Windows machine without a graphics card, median of 7 runs, with `tests/compare.py`:
+
+| | First Sidebench | This one |
+|---|---|---|
+| Program file | 13.7 MB | 5.5 MB |
+| Start to ready | 1.65 s | 0.42 s |
+| Memory of its own, one empty window | 174 MB | 40 MB |
+| Memory with shared parts, summed over processes | 387 MB | 66 MB |
+| Processes | 7 | 1 |
+| Processor at rest | 0.3 % | 0.3 % |
 
 ## What it does
 
