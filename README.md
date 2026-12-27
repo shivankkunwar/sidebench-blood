@@ -19,7 +19,7 @@ Shortcuts start with `Alt` (`Cmd` on macOS). They are shown in the app next to e
 ## Build
 
 1. Install [Blood](https://blood-lang.org) 0.0.25. On Windows also LLVM and the Visual Studio C++ tools.
-2. Run `blood build sidebench.main -o sidebench` (`sidebench.exe` on Windows).
+2. Run `blood pkg fetch`, then `blood build sidebench.main -o sidebench` (`sidebench.exe` on Windows).
 3. Start it: `./sidebench [FOLDER]`.
 
 Linux also needs Clang 19, [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29 and the packages listed in

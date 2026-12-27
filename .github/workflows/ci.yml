@@ -41,13 +41,13 @@ jobs:
           pwsh -File install.ps1 -Version $env:BLOOD_VERSION
           Add-Content $env:GITHUB_PATH "$env:LOCALAPPDATA\Programs\Blood\bin"
       - run: blood --version && clang --version
-      - run: blood check
+      - run: blood pkg fetch && blood check
       - run: blood test core code app
       - run: mkdir -p build && blood build sidebench.main -o build/sidebench.exe && ls -l build
       - name: Play the real program
         run: python tests/verify.py --shots shots
       - name: Numbers
-        if: always()
+        if: always() \&\& hashFiles('build/sidebench*') != ''
         run: python tests/measure.py --bin build/sidebench.exe
       - uses: actions/upload-artifact@v4
         if: always()
@@ -74,13 +74,13 @@ jobs:
           dirname "$(find ~/blood -type f -name blood | head -1)" >> "$GITHUB_PATH"
           echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
       - run: blood --version
-      - run: blood check
+      - run: blood pkg fetch && blood check
       - run: blood test core code app
       - run: mkdir -p build && blood build sidebench.main -o build/sidebench && ls -l build
       - name: Play the real program
         run: python3 tests/verify.py --shots shots
       - name: Numbers
-        if: always()
+        if: always() \&\& hashFiles('build/sidebench*') != ''
         run: python3 tests/measure.py --bin build/sidebench
       - uses: actions/upload-artifact@v4
         if: always()
@@ -101,13 +101,13 @@ jobs:
           mkdir -p ~/blood && gh release download v$BLOOD_VERSION -R anomalyco/blood -p blood-$BLOOD_VERSION-macos-arm64.tar.gz -O - | tar xz -C ~/blood
           dirname "$(find ~/blood -type f -name blood | head -1)" >> "$GITHUB_PATH"
       - run: blood --version
-      - run: blood check
+      - run: blood pkg fetch && blood check
       - run: blood test core code app
       - run: mkdir -p build && blood build sidebench.main -o build/sidebench && ls -l build
       - name: Play the real program
         run: python3 tests/verify.py --shots shots
       - name: Numbers
-        if: always()
+        if: always() \&\& hashFiles('build/sidebench*') != ''
         run: python3 tests/measure.py --bin build/sidebench
       - uses: actions/upload-artifact@v4
         if: always()
