@@ -3,7 +3,7 @@ name: CI
 # Linux and Windows on every push. macOS on request and for releases (its minutes cost ten times as much).
 on:
   push:
-    branches: [main]
+    branches: [main, ci]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -43,11 +43,16 @@ jobs:
       - run: blood --version && clang --version
       - run: blood pkg fetch && blood check
       - run: blood test core code app
-      - run: mkdir -p build && blood build sidebench.main -o build/sidebench.exe && ls -l build
+      - run: cat zz.txt || true
+        if: always()
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: mkdir -p build && blood build sidebench.main -o build/sidebench.exe && ls -l build
       - name: Play the real program
+        if: ${{ !cancelled() && hashFiles('build/sidebench*') != '' }}
         run: python tests/verify.py --shots shots
       - name: Numbers
-        if: always() && hashFiles('build/sidebench*') != ''
+        if: ${{ !cancelled() && hashFiles('build/sidebench*') != '' }}
         run: python tests/measure.py --bin build/sidebench.exe
       - uses: actions/upload-artifact@v4
         if: always()
@@ -76,11 +81,16 @@ jobs:
       - run: blood --version
       - run: blood pkg fetch && blood check
       - run: blood test core code app
-      - run: mkdir -p build && blood build sidebench.main -o build/sidebench && ls -l build
+      - run: cat zz.txt || true
+        if: always()
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: mkdir -p build && blood build sidebench.main -o build/sidebench && ls -l build
       - name: Play the real program
+        if: ${{ !cancelled() && hashFiles('build/sidebench*') != '' }}
         run: python3 tests/verify.py --shots shots
       - name: Numbers
-        if: always() && hashFiles('build/sidebench*') != ''
+        if: ${{ !cancelled() && hashFiles('build/sidebench*') != '' }}
         run: python3 tests/measure.py --bin build/sidebench
       - uses: actions/upload-artifact@v4
         if: always()
@@ -103,11 +113,16 @@ jobs:
       - run: blood --version
       - run: blood pkg fetch && blood check
       - run: blood test core code app
-      - run: mkdir -p build && blood build sidebench.main -o build/sidebench && ls -l build
+      - run: cat zz.txt || true
+        if: always()
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: mkdir -p build && blood build sidebench.main -o build/sidebench && ls -l build
       - name: Play the real program
+        if: ${{ !cancelled() && hashFiles('build/sidebench*') != '' }}
         run: python3 tests/verify.py --shots shots
       - name: Numbers
-        if: always() && hashFiles('build/sidebench*') != ''
+        if: ${{ !cancelled() && hashFiles('build/sidebench*') != '' }}
         run: python3 tests/measure.py --bin build/sidebench
       - uses: actions/upload-artifact@v4
         if: always()

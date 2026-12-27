@@ -40,11 +40,26 @@ test "prefs load missing or broken file and clamp rounding persistence" {
 
 test "config_dir matches platform app config path" {
     provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/custom/xdg")
-        std.sys.Env.Test.set("HOME", "/home/tester")
-        assert config_dir() == "/custom/xdg/dev.sidebench.desktop"
+        match std.os.target() {
+            .Windows => {
+                std.sys.Env.Test.set("APPDATA", "C:\\Users\\t\\AppData\\Roaming")
+                assert config_dir() == "C:\\Users\\t\\AppData\\Roaming\\dev.sidebench.desktop"
+                std.sys.Env.Test.unset("APPDATA")
+                std.sys.Env.Test.set("USERPROFILE", "C:\\Users\\t")
+                assert config_dir() == "C:\\Users\\t\\AppData\\Roaming\\dev.sidebench.desktop"
+            },
+            .MacOs => {
+                std.sys.Env.Test.set("HOME", "/Users/t")
+                assert config_dir() == "/Users/t/Library/Application Support/dev.sidebench.desktop"
+            },
+            _ => {
+                std.sys.Env.Test.set("XDG_CONFIG_HOME", "/custom/xdg")
+                std.sys.Env.Test.set("HOME", "/home/tester")
+                assert config_dir() == "/custom/xdg/dev.sidebench.desktop"
 
-        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
-        assert config_dir() == "/home/tester/.config/dev.sidebench.desktop"
+                std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+                assert config_dir() == "/home/tester/.config/dev.sidebench.desktop"
+            },
+        }
     }
 }

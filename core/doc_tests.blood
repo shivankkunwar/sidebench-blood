@@ -118,6 +118,9 @@ test "path escaping root is rejected across open save and create" {
         }
         assert esc3
 
+        // Making links needs special rights on Windows.
+        if std.os.target() is .Windows { return }
+
         // Symlink inside workspace pointing outside root is also rejected.
         let link_path = std.path.join(ws, "link_out")
         let _ = std.sys.Process.run(std.sys.Command {

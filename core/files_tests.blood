@@ -94,8 +94,8 @@ test "discover_repos finds repos without descending into them or skipped dirs" {
         // Direct root walk (matching projects.rs test)
         let direct = discover_repos_in([code_dir.clone()])
         assert direct.len() == 2u64
-        assert normalize_slashes(std.path.relative(code_dir, direct[0u64])) == "alpha"
-        assert normalize_slashes(std.path.relative(code_dir, direct[1u64])) == "group/beta"
+        assert normalize_slashes(std.path.relative_in(std.path.host_flavor(), code_dir, direct[0u64])) == "alpha"
+        assert normalize_slashes(std.path.relative_in(std.path.host_flavor(), code_dir, direct[1u64])) == "group/beta"
 
         // Full default_roots + discover_repos from home
         let from_home = discover_repos(home)
