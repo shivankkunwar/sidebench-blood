@@ -16,7 +16,7 @@ Both apps on the same Windows machine without a graphics card, median of 7 runs,
 |---|---|---|
 | Program file | 13.7 MB | 5.5 MB |
 | Start to ready | 1.65 s | 0.42 s |
-| Memory of its own, one empty window | 174 MB | 40 MB |
+| Memory of its own, one window (shells not counted) | 174 MB | 40 MB |
 | Memory with shared parts, summed over processes | 387 MB | 66 MB |
 | Processes | 7 | 1 |
 | Processor at rest | 0.3 % | 0.3 % |
