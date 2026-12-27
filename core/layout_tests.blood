@@ -1,0 +1,125 @@
+namespace core
+
+test "set_space_cwd renames only auto-named spaces" {
+    let s = Layout.initial("/home/me")
+    let id = s.active
+    Layout.apply(mut s, .SetSpaceCwd { id, cwd: "/home/me/code/sidebench" })?
+    assert s.spaces[Layout.active_ix(s)].cwd == "/home/me/code/sidebench"
+    assert s.spaces[Layout.active_ix(s)].name == "sidebench"
+
+    Layout.apply(mut s, .AddSpace { name: "Work", cwd: "/a" })?
+    let work = s.active
+    Layout.apply(mut s, .SetSpaceCwd { id: work, cwd: "/b" })?
+    assert s.spaces[Layout.active_ix(s)].name == "Work"
+    assert s.recent == ["/b", "/a", "/home/me/code/sidebench"]
+
+    let failed = try {
+        Layout.apply(mut s, .SetSpaceCwd { id: 999u32, cwd: "/c" })?
+        false
+    } catch {
+        Fail { message } => message.contains("999"),
+    }
+    assert failed
+}
+
+test "split then close returns to one focused pane" {
+    let s = Layout.initial("/work/demo")
+    let first = s.spaces[Layout.active_ix(s)].focused
+    Layout.apply(mut s, .SplitPane { id: first, axis: .Row })?
+    let second = s.spaces[Layout.active_ix(s)].focused
+    assert first != second
+
+    let all: Vec<u32> = []
+    Node.panes(s.spaces[Layout.active_ix(s)].root, mut all)
+    assert all == [first, second]
+
+    Layout.apply(mut s, .FocusPane { id: first })?
+    Layout.apply(mut s, .ClosePane { id: first })?
+    assert s.spaces[Layout.active_ix(s)].root == .Pane { id: second }
+    assert s.spaces[Layout.active_ix(s)].focused == second
+}
+
+test "rejected ops leave state unchanged" {
+    let s = Layout.initial("/work/demo")
+    let before = s.clone()
+    let space = s.active
+    let pane = s.spaces[Layout.active_ix(s)].focused
+
+    let e1 = try { Layout.apply(mut s, .ClosePane { id: pane })?; "" } catch { Fail { message } => message }
+    assert e1 == "cannot close the last pane in a space"
+    let e2 = try { Layout.apply(mut s, .CloseSpace { id: space })?; "" } catch { Fail { message } => message }
+    assert e2 == "cannot close the last space"
+    let e3 = try { Layout.apply(mut s, .SplitPane { id: 99u32, axis: .Row })?; "" } catch { Fail { message } => message }
+    assert e3.contains("99")
+    let e4 = try { Layout.apply(mut s, .SwitchSpace { id: 99u32 })?; "" } catch { Fail { message } => message }
+    assert e4.contains("99")
+    assert s == before
+}
+
+test "closing active space activates its neighbor" {
+    let s = Layout.initial("/work/a")
+    let a = s.active
+    Layout.apply(mut s, .AddSpace { name: "b", cwd: "/work/b" })?
+    let b = s.active
+    Layout.apply(mut s, .AddSpace { name: "c", cwd: "/work/c" })?
+    let c = s.active
+
+    Layout.apply(mut s, .SwitchSpace { id: b })?
+    Layout.apply(mut s, .CloseSpace { id: b })?
+    assert s.active == c
+
+    Layout.apply(mut s, .CloseSpace { id: c })?
+    assert s.active == a
+}
+
+test "persistence roundtrip repairs id counter and renames bad json" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-lay-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = std.path.join(tmp.path(), "layout.json")
+
+        let s = Layout.initial("/work/a")
+        Layout.apply(mut s, .SplitPane { id: 2u32, axis: .Row })?
+        Layout.apply(mut s, .PinPane { id: 3u32, command: "claude" })?
+        Layout.apply(mut s, .ToggleRoom)?
+        assert s.room == .Review
+        save_layout(path, s)?
+
+        let loaded = load_layout(path, "/fallback")
+        assert loaded.spaces.len() == 1u64
+        assert loaded.room == .Review
+        assert loaded.spaces[0u64].pinned == [(3u32, "claude")]
+
+        // New split must not collide with PaneId(3).
+        Layout.apply(mut loaded, .SplitPane { id: 3u32, axis: .Column })?
+        assert loaded.spaces[Layout.active_ix(loaded)].focused == 4u32
+
+        // Unpin with empty string removes entry.
+        Layout.apply(mut loaded, .PinPane { id: 3u32, command: "   " })?
+        assert loaded.spaces[0u64].pinned.len() == 0u64
+
+        // Bad JSON is renamed to layout.json.bad and fallback is returned.
+        std.sys.Fs.write(path, std.bytes.of_str("{ broken json"))?
+        let recovered = load_layout(path, "/fallback/dir")
+        assert recovered.spaces[0u64].cwd == "/fallback/dir"
+        assert recovered.spaces[0u64].name == "dir"
+        assert std.sys.Fs.exists("${path}.bad")?
+    }
+}
+
+test "wire format matches original sidebench layout.json contract" {
+    // Load an exact JSON written by the original Rust/Tauri app.
+    let rust_json = r#"{"spaces":[{"id":1,"name":"demo","cwd":"/work/demo","root":{"type":"split","axis":"row","first":{"type":"pane","id":2},"second":{"type":"pane","id":3}},"focused":3,"pinned":{"3":"claude"}}],"activeSpace":1,"room":"run","recent":["/work/old"]}"#
+    let loaded = decode_layout_json(rust_json, "/fallback")?
+    assert loaded.active == 1u32
+    assert loaded.room == .Run
+    assert loaded.last_id == 3u32
+    assert loaded.recent == ["/work/old"]
+    assert loaded.spaces[0u64].pinned == [(3u32, "claude")]
+
+    // Re-encoded JSON parses to identical JSON structure.
+    let encoded = encode_layout_json(loaded)
+    let v1 = std.json.Value.parse(rust_json)?
+    let v2 = std.json.Value.parse(encoded)?
+    assert v1 == v2
+}

@@ -1,0 +1,733 @@
+namespace code
+
+/// Cursor position in a buffer: 0-based line index and byte offset on a grapheme boundary.
+@derive(Copy, Eq, Ord, Show)
+pub struct Pos {
+    pub line: u32 = 0u32,
+    pub col: u32 = 0u32,
+}
+
+/// Selection range with an anchor (fixed end) and head (moving caret).
+@derive(Copy, Eq, Show)
+pub struct Sel {
+    pub anchor: Pos,
+    pub head: Pos,
+}
+
+pub fn Sel.lo(s: Sel) -> Pos {
+    if s.anchor <= s.head { s.anchor } else { s.head }
+}
+
+pub fn Sel.hi(s: Sel) -> Pos {
+    if s.anchor <= s.head { s.head } else { s.anchor }
+}
+
+pub fn Sel.is_empty(s: Sel) -> bool {
+    s.anchor == s.head
+}
+
+@derive(Copy, Eq)
+priv enum EditGroup {
+    None,
+    Insert,
+    Delete,
+}
+
+priv struct RawEdit {
+    from: Pos,
+    to_old: Pos,
+    to_new: Pos,
+    old_text: str,
+    new_text: str,
+}
+
+priv struct UndoStep {
+    edits: Vec<RawEdit>,
+    before_sels: Vec<Sel>,
+    before_main: u64,
+    after_sels: Vec<Sel>,
+    after_main: u64,
+    group: EditGroup,
+    timestamp_ms: u64,
+}
+
+@derive(Copy, Eq)
+priv struct ChangeSpan {
+    first: u32,
+    old_count: u32,
+    new_count: u32,
+}
+
+/// Gap-buffer-of-lines text model. Lines hold no trailing "\n" and all breaks are LF.
+pub struct Buffer {
+    priv front: Vec<str>,
+    priv back: Vec<str>,
+    priv total_bytes: u64,
+    priv rev_num: u64,
+    priv sels: Vec<Sel>,
+    priv main_idx: u64,
+    priv goal_cols: Vec<u32>,
+    priv has_goal: bool,
+    priv undo_stack: Vec<UndoStep>,
+    priv redo_stack: Vec<UndoStep>,
+    priv group_broken: bool,
+    priv pending_change: Option<ChangeSpan>,
+}
+
+priv const UNDO_LIMIT: u64 = 500u64
+priv const GROUP_WINDOW_MS: u64 = 500u64
+
+/// Split text into LF-normalized lines (handles "\r\n", "\n", and lone "\r").
+priv fn split_lf_lines(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = bytes[i]
+        if ch == 10u8 {
+            lines.push(text[start..i].clone())
+            i += 1u64
+            start = i
+        } else if ch == 13u8 {
+            lines.push(text[start..i].clone())
+            if i + 1u64 < n && bytes[i + 1u64] == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    lines.push(text[start..n].clone())
+    lines
+}
+
+/// Snap a byte offset down to a grapheme cluster boundary within `line`.
+priv fn snap_grapheme_floor(line: str, col: u64) -> u64 {
+    let n: u64 = line.len()
+    if col == 0u64 { return 0u64 }
+    if col >= n { return n }
+    let bytes: [u8] = line
+    // Two adjacent ASCII bytes on a single line (no CR/LF) are always a grapheme boundary.
+    if bytes[col] < 128u8 && bytes[col - 1u64] < 128u8 {
+        return col
+    }
+    let pos: u64 = std.text.floor_char_boundary(line, col)
+    if pos == 0u64 || pos >= n { return pos }
+    // Walk back to a safe ASCII boundary (or line start) to find exact grapheme start.
+    let anchor: u64 = pos
+    while anchor > 0u64 {
+        let prev_b: u8 = bytes[anchor - 1u64]
+        let cur_b: u8 = bytes[anchor]
+        if prev_b < 128u8 && cur_b < 128u8 {
+            break
+        }
+        anchor = std.text.char_start_before(line, anchor)
+    }
+    let cur: u64 = anchor
+    while cur < n {
+        let next: u64 = std.text.next_grapheme(line, cur)
+        if next > pos {
+            return cur
+        }
+        if next == pos {
+            return pos
+        }
+        cur = next
+    }
+    n
+}
+
+priv fn buf_move_gap(mut b: Buffer, target: u64) {
+    while b.front.len() > target {
+        let .Some(s) = b.front.try_pop() else { break }
+        b.back.push(move s)
+    }
+    while b.front.len() < target {
+        let .Some(s) = b.back.try_pop() else { break }
+        b.front.push(move s)
+    }
+}
+
+priv fn buf_record_change(mut b: Buffer, first: u32, old_count: u32, new_count: u32) {
+    match b.pending_change {
+        .None => {
+            b.pending_change = .Some(ChangeSpan { first, old_count, new_count })
+        },
+        .Some(prev) => {
+            let e1_cur: u32 = prev.first + prev.new_count
+            let e2_cur: u32 = first + old_count
+            let lo_cur: u32 = if prev.first < first { prev.first } else { first }
+            let hi_cur: u32 = if e1_cur > e2_cur { e1_cur } else { e2_cur }
+            let span: u32 = hi_cur - lo_cur
+            let old_combined: u32 = span - prev.new_count + prev.old_count
+            let new_combined: u32 = span - old_count + new_count
+            b.pending_change = .Some(ChangeSpan {
+                first: lo_cur,
+                old_count: old_combined,
+                new_count: new_combined,
+            })
+        },
+    }
+}
+
+priv fn buf_set_line(mut b: Buffer, ix: u64, move s: str) {
+    let fl: u64 = b.front.len()
+    let new_len: u64 = s.len()
+    if ix < fl {
+        let old_len: u64 = b.front[ix].len()
+        b.total_bytes = b.total_bytes - old_len + new_len
+        let _ = std.Vec.replace(mut b.front, ix, move s) ?? ""
+    } else {
+        let bi: u64 = b.back.len() - 1u64 - (ix - fl)
+        let old_len: u64 = b.back[bi].len()
+        b.total_bytes = b.total_bytes - old_len + new_len
+        let _ = std.Vec.replace(mut b.back, bi, move s) ?? ""
+    }
+}
+
+/// Extract text in `[from, to)` assuming `from <= to` and both are clamped.
+priv fn buf_slice_text(b: Buffer, from: Pos, to: Pos) -> str {
+    if from == to { return "" }
+    if from.line == to.line {
+        let ln: view str = b.line(from.line)
+        return ln[from.col.to_u64()..to.col.to_u64()].clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first_ln: view str = b.line(from.line)
+    out.push_str(first_ln[from.col.to_u64()..first_ln.len()])
+    let li: u32 = from.line + 1u32
+    while li < to.line {
+        out.push_byte(10u8)
+        out.push_str(b.line(li))
+        li += 1u32
+    }
+    out.push_byte(10u8)
+    let last_ln: view str = b.line(to.line)
+    out.push_str(last_ln[0u64..to.col.to_u64()])
+    out.to_str() ?? ""
+}
+
+/// Apply one raw replacement directly to buffer lines without touching undo/selections.
+/// Returns the end position of the inserted text.
+priv fn buf_apply_raw(mut b: Buffer, from: Pos, to: Pos, text: str) -> Pos {
+    let start_line: u64 = from.line.to_u64()
+    let end_line: u64 = to.line.to_u64()
+    let old_line_count: u32 = (end_line - start_line + 1u64).to_u32()
+
+    let prefix: str = b.line(from.line)[0u64..from.col.to_u64()].clone()
+    let end_ln_view: view str = b.line(to.line)
+    let suffix: str = end_ln_view[to.col.to_u64()..end_ln_view.len()].clone()
+
+    let parts: Vec<str> = split_lf_lines(text)
+    let part_count: u64 = parts.len()
+    let end_pos: Pos = Pos { line: from.line, col: from.col }
+
+    if part_count == 1u64 {
+        let combined: str = std.text.with_capacity(prefix.len() + parts[0u64].len() + suffix.len())
+        combined.push(prefix)
+        combined.push(parts[0u64])
+        let new_col: u32 = combined.len().to_u32()
+        combined.push(suffix)
+        end_pos = Pos { line: from.line, col: new_col }
+
+        if old_line_count == 1u32 {
+            buf_set_line(mut b, start_line, move combined)
+        } else {
+            buf_move_gap(mut b, start_line)
+            let k: u32 = 0u32
+            while k < old_line_count {
+                let .Some(removed) = b.back.try_pop() else { break }
+                b.total_bytes -= removed.len()
+                k += 1u32
+            }
+            b.total_bytes += combined.len()
+            b.front.push(move combined)
+        }
+        buf_record_change(mut b, from.line, old_line_count, 1u32)
+        b.rev_num += 1u64
+        return end_pos
+    }
+
+    // Multi-line replacement: build the new slice of lines and splice at the gap.
+    let new_lines: Vec<str> = Vec.with_capacity<str>(part_count)
+    let first_line: str = std.text.with_capacity(prefix.len() + parts[0u64].len())
+    first_line.push(prefix)
+    first_line.push(parts[0u64])
+    new_lines.push(move first_line)
+
+    let pi: u64 = 1u64
+    while pi + 1u64 < part_count {
+        new_lines.push(parts[pi].clone())
+        pi += 1u64
+    }
+
+    let last_part: view str = parts[part_count - 1u64]
+    let end_col: u32 = last_part.len().to_u32()
+    let last_line: str = std.text.with_capacity(last_part.len() + suffix.len())
+    last_line.push(last_part)
+    last_line.push(suffix)
+    new_lines.push(move last_line)
+
+    end_pos = Pos {
+        line: from.line + (part_count - 1u64).to_u32(),
+        col: end_col,
+    }
+
+    buf_move_gap(mut b, start_line)
+    let k: u32 = 0u32
+    while k < old_line_count {
+        let .Some(removed) = b.back.try_pop() else { break }
+        b.total_bytes -= removed.len()
+        k += 1u32
+    }
+    for nl in move new_lines {
+        b.total_bytes += nl.len()
+        b.front.push(move nl)
+    }
+
+    buf_record_change(mut b, from.line, old_line_count, part_count.to_u32())
+    b.rev_num += 1u64
+    end_pos
+}
+
+/// Shift a position across a raw replacement `[from, to_old) -> [from, to_new)`.
+priv fn shift_pos(p: Pos, from: Pos, to_old: Pos, to_new: Pos) -> Pos {
+    if p <= from { return p }
+    if p <= to_old { return to_new }
+    if p.line == to_old.line {
+        return Pos {
+            line: to_new.line,
+            col: to_new.col + (p.col - to_old.col),
+        }
+    }
+    Pos {
+        line: (p.line.to_i64() + to_new.line.to_i64() - to_old.line.to_i64()).to_u32(),
+        col: p.col,
+    }
+}
+
+priv fn sels_overlap(a: Sel, b: Sel) -> bool {
+    let a_lo: Pos = a.lo()
+    let a_hi: Pos = a.hi()
+    let b_lo: Pos = b.lo()
+    let b_hi: Pos = b.hi()
+    if a.is_empty() && b.is_empty() {
+        return a_lo == b_lo
+    }
+    if a.is_empty() {
+        return a_lo >= b_lo && a_lo <= b_hi
+    }
+    if b.is_empty() {
+        return b_lo >= a_lo && b_lo <= a_hi
+    }
+    a_lo < b_hi && b_lo < a_hi
+}
+
+priv fn merge_sels(prev: Sel, next: Sel, prefer_next_dir: bool) -> Sel {
+    let lo: Pos = if prev.lo() <= next.lo() { prev.lo() } else { next.lo() }
+    let hi: Pos = if prev.hi() >= next.hi() { prev.hi() } else { next.hi() }
+    let forward: bool = if prefer_next_dir {
+        next.anchor <= next.head
+    } else {
+        prev.anchor <= prev.head
+    }
+    if forward {
+        Sel { anchor: lo, head: hi }
+    } else {
+        Sel { anchor: hi, head: lo }
+    }
+}
+
+/// Clamp, sort, and merge overlapping selections while tracking which entry is `main`.
+priv fn buf_normalize_sels(mut b: Buffer) {
+    if b.sels.is_empty() {
+        b.sels.push(Sel { anchor: Pos { line: 0u32, col: 0u32 }, head: Pos { line: 0u32, col: 0u32 } })
+        b.main_idx = 0u64
+        return
+    }
+    let main_i: u64 = if b.main_idx < b.sels.len() { b.main_idx } else { b.sels.len() - 1u64 }
+    let tagged: Vec<(Sel, bool)> = Vec.with_capacity<(Sel, bool)>(b.sels.len())
+    let i: u64 = 0u64
+    while i < b.sels.len() {
+        let s: Sel = b.sels[i]
+        let clamped: Sel = Sel { anchor: b.clamp(s.anchor), head: b.clamp(s.head) }
+        tagged.push((clamped, i == main_i))
+        i += 1u64
+    }
+    tagged.sort_by { a, c =>
+        let lo_cmp: Ordering = a.0.lo().cmp(c.0.lo())
+        if lo_cmp != .Equal { return lo_cmp }
+        a.0.hi().cmp(c.0.hi())
+    }
+    b.sels.clear()
+    let new_main: u64 = 0u64
+    let j: u64 = 0u64
+    while j < tagged.len() {
+        let cur_sel: Sel = tagged[j].0
+        let cur_is_main: bool = tagged[j].1
+        if b.sels.is_empty() {
+            b.sels.push(cur_sel)
+            if cur_is_main { new_main = 0u64 }
+        } else {
+            let last_i: u64 = b.sels.len() - 1u64
+            let prev_sel: Sel = b.sels[last_i]
+            if sels_overlap(prev_sel, cur_sel) {
+                let merged: Sel = merge_sels(prev_sel, cur_sel, cur_is_main)
+                b.sels[last_i] = merged
+                if cur_is_main { new_main = last_i }
+            } else {
+                b.sels.push(cur_sel)
+                if cur_is_main { new_main = b.sels.len() - 1u64 }
+            }
+        }
+        j += 1u64
+    }
+    b.main_idx = new_main
+}
+
+priv fn buf_push_undo(
+    mut b: Buffer,
+    move edits: Vec<RawEdit>,
+    move before_sels: Vec<Sel>,
+    before_main: u64,
+    group: EditGroup,
+    now_ms: u64,
+) {
+    if edits.is_empty() { return }
+    b.redo_stack.clear()
+    let after_sels: Vec<Sel> = b.sels.clone()
+    let after_main: u64 = b.main_idx
+
+    let can_merge: bool = !b.group_broken
+        && group != .None
+        && !b.undo_stack.is_empty()
+        && b.undo_stack[b.undo_stack.len() - 1u64].group == group
+        && now_ms >= b.undo_stack[b.undo_stack.len() - 1u64].timestamp_ms
+        && (now_ms - b.undo_stack[b.undo_stack.len() - 1u64].timestamp_ms) <= GROUP_WINDOW_MS
+
+    if can_merge {
+        let top_i: u64 = b.undo_stack.len() - 1u64
+        // Fast path: merge adjacent single-cursor pure insertions into one RawEdit.
+        if group == .Insert
+            && edits.len() == 1u64
+            && b.undo_stack[top_i].edits.len() == 1u64
+            && edits[0u64].old_text.is_empty()
+            && b.undo_stack[top_i].edits[0u64].old_text.is_empty()
+            && edits[0u64].from == b.undo_stack[top_i].edits[0u64].to_new
+        {
+            b.undo_stack[top_i].edits[0u64].new_text.push(edits[0u64].new_text)
+            b.undo_stack[top_i].edits[0u64].to_new = edits[0u64].to_new
+        } else {
+            b.undo_stack[top_i].edits.append_move(move edits)
+        }
+        b.undo_stack[top_i].after_sels = move after_sels
+        b.undo_stack[top_i].after_main = after_main
+        b.undo_stack[top_i].timestamp_ms = now_ms
+        return
+    }
+
+    b.group_broken = group == .None
+    b.undo_stack.push(UndoStep {
+        edits: move edits,
+        before_sels: move before_sels,
+        before_main,
+        after_sels: move after_sels,
+        after_main,
+        group,
+        timestamp_ms: now_ms,
+    })
+    if b.undo_stack.len() > UNDO_LIMIT {
+        b.undo_stack.drop_front(1u64)
+    }
+}
+
+priv fn buf_break_group(mut b: Buffer) {
+    b.group_broken = true
+}
+
+priv fn buf_clear_goal(mut b: Buffer) {
+    b.has_goal = false
+    b.goal_cols.clear()
+}
+
+/// Apply one edit recorded into `edits`, without modifying selections yet.
+priv fn buf_exec_edit(mut b: Buffer, from: Pos, to: Pos, text: str, mut edits: Vec<RawEdit>) -> Pos {
+    let f: Pos = b.clamp(from)
+    let t: Pos = b.clamp(to)
+    let lo: Pos = if f <= t { f } else { t }
+    let hi: Pos = if f <= t { t } else { f }
+    let old_text: str = buf_slice_text(b, lo, hi)
+    if old_text == text {
+        return hi
+    }
+    let to_new: Pos = buf_apply_raw(mut b, lo, hi, text)
+    // Store normalized LF text so redo matches what buf_apply_raw wrote.
+    let norm_new: str = buf_slice_text(b, lo, to_new)
+    edits.push(RawEdit {
+        from: lo,
+        to_old: hi,
+        to_new,
+        old_text: move old_text,
+        new_text: move norm_new,
+    })
+    to_new
+}
+
+pub fn Buffer.new(text: str) -> Buffer {
+    let lines: Vec<str> = split_lf_lines(text)
+    let total_bytes: u64 = 0u64
+    for ln in lines {
+        total_bytes += ln.len()
+    }
+    let init_sel: Sel = Sel {
+        anchor: Pos { line: 0u32, col: 0u32 },
+        head: Pos { line: 0u32, col: 0u32 },
+    }
+    let sels: Vec<Sel> = [init_sel]
+    Buffer {
+        front: move lines,
+        back: [],
+        total_bytes,
+        rev_num: 0u64,
+        sels: move sels,
+        main_idx: 0u64,
+        goal_cols: [],
+        has_goal: false,
+        undo_stack: [],
+        redo_stack: [],
+        group_broken: true,
+        pending_change: .None,
+    }
+}
+
+pub fn Buffer.line_count(b: Buffer) -> u32 {
+    (b.front.len() + b.back.len()).to_u32()
+}
+
+pub fn Buffer.line(b: Buffer, ix: u32) -> view str {
+    let i: u64 = ix.to_u64()
+    let fl: u64 = b.front.len()
+    if i < fl {
+        b.front[i]
+    } else {
+        b.back[b.back.len() - 1u64 - (i - fl)]
+    }
+}
+
+pub fn Buffer.text(b: Buffer) -> str {
+    let n: u32 = b.line_count()
+    let cap: u64 = b.total_bytes + (n - 1u32).to_u64()
+    let out: str = std.text.with_capacity(cap)
+    let i: u32 = 0u32
+    while i < n {
+        if i > 0u32 {
+            out.push_byte(10u8)
+        }
+        out.push(b.line(i))
+        i += 1u32
+    }
+    out
+}
+
+pub fn Buffer.rev(b: Buffer) -> u64 {
+    b.rev_num
+}
+
+pub fn Buffer.equals(b: Buffer, text: str) -> bool {
+    let n: u32 = b.line_count()
+    let expected_len: u64 = b.total_bytes + (n - 1u32).to_u64()
+    if text.len() != expected_len { return false }
+    let tb: [u8] = text
+    let pos: u64 = 0u64
+    let i: u32 = 0u32
+    while i < n {
+        if i > 0u32 {
+            if tb[pos] != 10u8 { return false }
+            pos += 1u64
+        }
+        let ln: view str = b.line(i)
+        let ln_len: u64 = ln.len()
+        if ln_len > 0u64 {
+            let lb: [u8] = ln
+            let j: u64 = 0u64
+            while j < ln_len {
+                if tb[pos + j] != lb[j] { return false }
+                j += 1u64
+            }
+            pos += ln_len
+        }
+        i += 1u32
+    }
+    pos == tb.len
+}
+
+pub fn Buffer.sels(b: Buffer) -> [Sel] {
+    b.sels.view_of()
+}
+
+pub fn Buffer.main(b: Buffer) -> Sel {
+    b.sels[b.main_idx]
+}
+
+pub fn Buffer.clamp(b: Buffer, p: Pos) -> Pos {
+    let last_line: u32 = b.line_count() - 1u32
+    let line: u32 = if p.line > last_line { last_line } else { p.line }
+    let ln: view str = b.line(line)
+    let col: u32 = snap_grapheme_floor(ln, p.col.to_u64()).to_u32()
+    Pos { line, col }
+}
+
+pub fn Buffer.set_sel(mut b: Buffer, s: Sel) {
+    let clamped: Sel = Sel { anchor: b.clamp(s.anchor), head: b.clamp(s.head) }
+    b.sels.clear()
+    b.sels.push(clamped)
+    b.main_idx = 0u64
+    buf_break_group(mut b)
+    buf_clear_goal(mut b)
+}
+
+pub fn Buffer.add_sel(mut b: Buffer, s: Sel) {
+    let clamped: Sel = Sel { anchor: b.clamp(s.anchor), head: b.clamp(s.head) }
+    b.sels.push(clamped)
+    b.main_idx = b.sels.len() - 1u64
+    buf_normalize_sels(mut b)
+    buf_break_group(mut b)
+    buf_clear_goal(mut b)
+}
+
+pub fn Buffer.selected_text(b: Buffer) -> str {
+    let all_empty: bool = true
+    for s in b.sels {
+        if !s.is_empty() {
+            all_empty = false
+            break
+        }
+    }
+    if all_empty {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let prev_line: u32 = 0xFFFF_FFFFu32
+        for s in b.sels {
+            if s.head.line != prev_line {
+                out.push_str(b.line(s.head.line))
+                out.push_byte(10u8)
+                prev_line = s.head.line
+            }
+        }
+        return out.to_str() ?? ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.sels.len() {
+        if i > 0u64 {
+            out.push_byte(10u8)
+        }
+        let s: Sel = b.sels[i]
+        if !s.is_empty() {
+            out.push_str(buf_slice_text(b, s.lo(), s.hi()))
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Buffer.replace_all(mut b: Buffer, text: str) {
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let last_line: u32 = b.line_count() - 1u32
+    let end_pos: Pos = Pos { line: last_line, col: b.line(last_line).len().to_u32() }
+    let edits: Vec<RawEdit> = []
+    let _ = buf_exec_edit(mut b, Pos { line: 0u32, col: 0u32 }, end_pos, text, mut edits)
+    if edits.is_empty() { return }
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}
+
+pub fn Buffer.replace_range(mut b: Buffer, from: Pos, to: Pos, text: str) -> Pos {
+    let f: Pos = b.clamp(from)
+    let t: Pos = b.clamp(to)
+    let lo: Pos = if f <= t { f } else { t }
+    let hi: Pos = if f <= t { t } else { f }
+
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let edits: Vec<RawEdit> = []
+    let end_pos: Pos = buf_exec_edit(mut b, lo, hi, text, mut edits)
+    if edits.is_empty() {
+        return hi
+    }
+    let i: u64 = 0u64
+    while i < b.sels.len() {
+        let s: Sel = b.sels[i]
+        let ns: Sel = Sel {
+            anchor: shift_pos(s.anchor, lo, hi, end_pos),
+            head: shift_pos(s.head, lo, hi, end_pos),
+        }
+        b.sels[i] = ns
+        i += 1u64
+    }
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+    end_pos
+}
+
+pub fn Buffer.undo(mut b: Buffer) -> bool {
+    let .Some(step) = b.undo_stack.try_pop() else { return false }
+    let i: u64 = step.edits.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e_from: Pos = step.edits[i].from
+        let e_to_new: Pos = step.edits[i].to_new
+        let e_old: str = step.edits[i].old_text.clone()
+        let _ = buf_apply_raw(mut b, e_from, e_to_new, e_old)
+    }
+    b.sels = step.before_sels.clone()
+    b.main_idx = step.before_main
+    buf_normalize_sels(mut b)
+    buf_break_group(mut b)
+    buf_clear_goal(mut b)
+    b.redo_stack.push(move step)
+    true
+}
+
+pub fn Buffer.redo(mut b: Buffer) -> bool {
+    let .Some(step) = b.redo_stack.try_pop() else { return false }
+    let i: u64 = 0u64
+    while i < step.edits.len() {
+        let e_from: Pos = step.edits[i].from
+        let e_to_old: Pos = step.edits[i].to_old
+        let e_new: str = step.edits[i].new_text.clone()
+        let _ = buf_apply_raw(mut b, e_from, e_to_old, e_new)
+        i += 1u64
+    }
+    b.sels = step.after_sels.clone()
+    b.main_idx = step.after_main
+    buf_normalize_sels(mut b)
+    buf_break_group(mut b)
+    buf_clear_goal(mut b)
+    b.undo_stack.push(move step)
+    true
+}
+
+pub fn Buffer.first_changed_line(b: Buffer) -> u32 {
+    match b.pending_change {
+        .Some(c) => c.first,
+        .None => b.line_count(),
+    }
+}
+
+pub fn Buffer.take_change(mut b: Buffer) -> Option<(u32, u32, u32)> {
+    match b.pending_change {
+        .Some(c) => {
+            b.pending_change = .None
+            .Some((c.first, c.old_count, c.new_count))
+        },
+        .None => .None,
+    }
+}

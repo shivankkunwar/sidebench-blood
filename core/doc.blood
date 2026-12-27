@@ -1,0 +1,391 @@
+namespace core
+
+@derive(Eq, Show)
+pub struct Doc {
+    pub path: str,
+    pub text: str,
+    pub hash: str,
+    pub crlf: bool,
+    pub has_bom: bool,
+    pub readonly: bool,
+}
+
+@derive(Eq, Show)
+pub enum SaveOutcome {
+    Saved { text: str, hash: str, formatted: bool },
+    Conflict { disk_text: str, disk_hash: str },
+}
+
+@overflow(wrap)
+priv fn fnv1a_u64(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..bytes.len {
+        hash = (hash ^ bytes[i].to_u64()) * 0x0100000001b3u64
+    }
+    hash
+}
+
+priv fn fnv1a_hex(bytes: [u8]) -> str {
+    let h = fnv1a_u64(bytes)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _i in 0u64..16u64 {
+        let nib = ((h >> shift) & 0xFu64).to_u8()
+        let ch: u8 = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+        out.push_byte(ch)
+        if shift >= 4u64 {
+            shift = shift - 4u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+priv fn is_inside_root(candidate: str, root_canon: str) -> bool {
+    let flavor = std.path.host_flavor()
+    candidate == root_canon || std.path.is_under_in(flavor, candidate, root_canon)
+}
+
+priv fn resolve_inside(root: str, rel: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let root_canon = try {
+        std.sys.Fs.resolve(root)?
+    } catch {
+        e => fail Fail { message: "invalid workspace root: ${io_text(e)}" },
+    }
+    let flavor = std.path.host_flavor()
+    let candidate = std.path.join_in(flavor, root_canon, rel)
+    let exists = try {
+        std.sys.Fs.exists(candidate)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        let canon = try {
+            std.sys.Fs.resolve(candidate)?
+        } catch {
+            e => fail Fail { message: "cannot resolve ${rel}: ${io_text(e)}" },
+        }
+        if !is_inside_root(canon, root_canon) {
+            fail Fail { message: "path escapes workspace root" }
+        }
+        return canon
+    }
+
+    // Reject lexical escapes (including `missing/../../outside`) before checking existing ancestors.
+    let norm = std.path.normalize_in(flavor, candidate)
+    if !is_inside_root(norm, root_canon) {
+        fail Fail { message: "path escapes workspace root" }
+    }
+
+    // Walk up until an existing parent is found and canonicalize it to catch symlinks escaping root.
+    let cur = norm.clone()
+    let tail_parts: Vec<str> = []
+    while true {
+        let parent_opt: Option<str> = try {
+            .Some(std.path.parent_in(flavor, cur)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(parent) = parent_opt else { break }
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        let leaf_opt: Option<str> = try {
+            .Some(std.path.file_name_in(flavor, cur)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if leaf_opt is .Some(leaf) {
+            tail_parts.push(leaf)
+        }
+        let p_exists = try {
+            std.sys.Fs.exists(parent)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if p_exists {
+            let canon_parent = try {
+                std.sys.Fs.resolve(parent)?
+            } catch {
+                e => fail Fail { message: "invalid parent: ${io_text(e)}" },
+            }
+            if !is_inside_root(canon_parent, root_canon) {
+                fail Fail { message: "path escapes workspace root" }
+            }
+            let rebuilt = canon_parent
+            let idx = tail_parts.len()
+            while idx > 0u64 {
+                idx = idx - 1u64
+                rebuilt = std.path.join_in(flavor, rebuilt, tail_parts[idx])
+            }
+            return rebuilt
+        }
+        cur = parent
+    }
+    norm
+}
+
+pub fn open_doc(root: str, rel: str) -> Doc needs { std.sys.Fs } fails { Fail } {
+    let full = resolve_inside(root, rel)?
+    let bytes = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        e => fail Fail { message: "read failed for ${rel}: ${io_text(e)}" },
+    }
+    let bv = bytes.view_of()
+    let hash = fnv1a_hex(bv)
+    let bom = has_utf8_bom(bv)
+    let body: [u8] = if bom { bv[3u64..bv.len] } else { bv }
+
+    let raw_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(body)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw_text) = raw_opt else {
+        return Doc {
+            path: rel.clone(),
+            text: "[binary or non-UTF-8 file — read-only]",
+            hash,
+            crlf: false,
+            has_bom: false,
+            readonly: true,
+        }
+    }
+
+    let crlf = raw_text.contains("\r\n")
+    let text = raw_text.replace("\r\n", "\n")
+    Doc {
+        path: rel.clone(),
+        text,
+        hash,
+        crlf,
+        has_bom: bom,
+        readonly: false,
+    }
+}
+
+priv fn local_node_bin(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let bin_name = if std.os.target() is .Windows { "${name}.cmd" } else { name.clone() }
+    let p = std.path.join_in(
+        flavor,
+        std.path.join_in(flavor, std.path.join_in(flavor, root, "node_modules"), ".bin"),
+        bin_name,
+    )
+    let is_file = try {
+        let st = std.sys.Fs.stat(p)?
+        st.kind == std.sys.FileKind.File || st.kind == std.sys.FileKind.Symlink
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if is_file { .Some(p) } else { .None }
+}
+
+priv fn run_formatter_stdin(
+    root: str,
+    exe: str,
+    move args: Vec<str>,
+    input: str,
+) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: exe.clone(),
+        args,
+        cwd: root.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let child_opt: Option<std.sys.PipeChild> = try {
+        .Some(std.sys.spawn_stdin(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(child) = child_opt else { return .None }
+    let in_bytes: [u8] = input
+    let write_ok = try {
+        child.write_all(in_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        std.sys.PipeChild.abort(move child)
+        return .None
+    }
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.PipeChild.close(move child)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(out) = out_opt else { return .None }
+    if !exit_ok(out.status) {
+        return .None
+    }
+    .Some(out.stdout)
+}
+
+priv fn try_format(root: str, rel: str, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let ext_opt: Option<str> = try {
+        .Some(std.path.extension_in(std.path.host_flavor(), rel)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(ext_raw) = ext_opt else { return .None }
+    let ext = to_ascii_lower(ext_raw)
+    if ext == "rs" {
+        return run_formatter_stdin(root, "rustfmt", ["--edition", "2021", "--emit=stdout"], text)
+    }
+    if ext == "go" {
+        return run_formatter_stdin(root, "gofmt", [], text)
+    }
+    if ext == "js"
+        || ext == "jsx"
+        || ext == "ts"
+        || ext == "tsx"
+        || ext == "mjs"
+        || ext == "cjs"
+        || ext == "json"
+        || ext == "css"
+        || ext == "scss"
+        || ext == "html"
+        || ext == "vue"
+        || ext == "md"
+    {
+        if local_node_bin(root, "biome") is .Some(biome) {
+            if run_formatter_stdin(root, biome, ["format", "--stdin-file-path", rel.clone()], text) is .Some(out) {
+                return .Some(out)
+            }
+        }
+        if local_node_bin(root, "prettier") is .Some(prettier) {
+            return run_formatter_stdin(root, prettier, ["--stdin-filepath", rel.clone()], text)
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn save_doc(
+    root: str,
+    rel: str,
+    text: str,
+    expected_hash: Option<str>,
+    crlf: bool,
+    has_bom: bool,
+    format: bool,
+) -> SaveOutcome needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    let full = resolve_inside(root, rel)?
+
+    if expected_hash is .Some(expected) {
+        let disk_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if disk_opt is .Some(disk_bytes) {
+            let dv = disk_bytes.view_of()
+            let disk_hash = fnv1a_hex(dv)
+            if disk_hash != expected {
+                let body: [u8] = if has_utf8_bom(dv) { dv[3u64..dv.len] } else { dv }
+                let disk_text = std.text.from_utf8_lossy(body).replace("\r\n", "\n")
+                return .Conflict { disk_text, disk_hash }
+            }
+        }
+    }
+
+    let final_lf: str = ""
+    let formatted: bool = false
+    if format {
+        if try_format(root, rel, text) is .Some(fmt) {
+            final_lf = fmt.replace("\r\n", "\n")
+            formatted = true
+        } else {
+            final_lf = text.replace("\r\n", "\n")
+        }
+    } else {
+        final_lf = text.replace("\r\n", "\n")
+    }
+
+    let encoded_body = if crlf {
+        final_lf.replace("\n", "\r\n")
+    } else {
+        final_lf.clone()
+    }
+    let out_bytes = std.bytes.Bytes.with_capacity(encoded_body.len() + 3u64)
+    if has_bom {
+        out_bytes.push_byte(0xEFu8)
+        out_bytes.push_byte(0xBBu8)
+        out_bytes.push_byte(0xBFu8)
+    }
+    out_bytes.push_str(encoded_body)
+    let new_hash = fnv1a_hex(out_bytes.view_of())
+
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent_in(flavor, full)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail Fail { message: "mkdir failed: ${io_text(e)}" },
+            }
+        }
+    }
+
+    // `std.sys.Fs.write` delegates to `std.os.save_atomic`: sibling temp file, permission
+    // preservation on POSIX, fsync, and atomic rename.
+    try {
+        std.sys.Fs.write(full, std.bytes.Bytes.into_vec(move out_bytes))?
+    } catch {
+        e => fail Fail { message: "atomic save failed: ${io_text(e)}" },
+    }
+
+    .Saved {
+        text: final_lf,
+        hash: new_hash,
+        formatted,
+    }
+}
+
+pub fn create_entry(root: str, rel: str, is_dir: bool) needs { std.sys.Fs } fails { Fail } {
+    let full = resolve_inside(root, rel)?
+    if is_dir {
+        try {
+            std.sys.Fs.make_dir_all(full)?
+        } catch {
+            e => fail Fail { message: "mkdir failed: ${io_text(e)}" },
+        }
+        return
+    }
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent_in(flavor, full)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail Fail { message: "mkdir failed: ${io_text(e)}" },
+            }
+        }
+    }
+    let exists = try {
+        std.sys.Fs.exists(full)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        try {
+            std.sys.Fs.write(full, [])?
+        } catch {
+            e => fail Fail { message: "create file failed: ${io_text(e)}" },
+        }
+    }
+}

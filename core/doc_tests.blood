@@ -1,0 +1,140 @@
+namespace core
+
+test "preserves bom crlf and detects external conflict" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-doc-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+
+        let raw = std.bytes.Bytes.new()
+        raw.push_byte(0xEFu8)
+        raw.push_byte(0xBBu8)
+        raw.push_byte(0xBFu8)
+        raw.push_str("hello\r\nworld\r\n")
+        std.sys.Fs.write(std.path.join(root, "a.txt"), std.bytes.Bytes.into_vec(move raw))?
+
+        let snap = open_doc(root, "a.txt")?
+        assert snap.has_bom
+        assert snap.crlf
+        assert !snap.readonly
+        assert snap.text == "hello\nworld\n"
+        assert snap.hash.len() == 16u64
+
+        let outcome = save_doc(
+            root,
+            "a.txt",
+            "hello\nupdated\n",
+            .Some(snap.hash),
+            snap.crlf,
+            snap.has_bom,
+            false,
+        )?
+        let saved_hash = match outcome {
+            .Saved { hash, formatted, .. } => {
+                assert !formatted
+                hash
+            },
+            .Conflict { .. } => {
+                assert false
+                ""
+            },
+        }
+
+        let on_disk = std.sys.Fs.read(std.path.join(root, "a.txt"))?
+        let dv = on_disk.view_of()
+        assert has_utf8_bom(dv)
+        assert std.text.from_utf8_slice(dv[3u64..dv.len])? == "hello\r\nupdated\r\n"
+
+        // External edit while editor holds stale hash triggers Conflict.
+        std.sys.Fs.write(std.path.join(root, "a.txt"), std.bytes.of_str("agent edit\n"))?
+        let conflict = save_doc(
+            root,
+            "a.txt",
+            "my unsaved edit\n",
+            .Some(saved_hash),
+            false,
+            false,
+            false,
+        )?
+        assert match conflict {
+            .Conflict { disk_text, disk_hash } => disk_text == "agent edit\n" && disk_hash.len() == 16u64,
+            .Saved { .. } => false,
+        }
+    }
+}
+
+test "binary file opens read-only and create_entry preserves existing files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-bin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+
+        std.sys.Fs.write(std.path.join(root, "bin.dat"), [0xFFu8, 0xFEu8, 0x00u8, 0x80u8])?
+        let doc = open_doc(root, "bin.dat")?
+        assert doc.readonly
+        assert doc.text == "[binary or non-UTF-8 file — read-only]"
+
+        create_entry(root, "nested/sub", true)?
+        create_entry(root, "nested/sub/new.txt", false)?
+        assert std.sys.Fs.exists(std.path.join(root, "nested/sub/new.txt"))?
+
+        // create_entry does not clobber existing file contents
+        std.sys.Fs.write(std.path.join(root, "nested/sub/new.txt"), std.bytes.of_str("keep me"))?
+        create_entry(root, "nested/sub/new.txt", false)?
+        assert open_doc(root, "nested/sub/new.txt")?.text == "keep me"
+    }
+}
+
+test "path escaping root is rejected across open save and create" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-esc-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let ws = std.path.join(tmp.path(), "ws")
+        let outside = std.path.join(tmp.path(), "secret.txt")
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.write(outside, std.bytes.of_str("secret\n"))?
+
+        let esc1 = try {
+            let _ = open_doc(ws, "../secret.txt")?
+            false
+        } catch {
+            Fail { message } => message == "path escapes workspace root",
+        }
+        assert esc1
+
+        let esc2 = try {
+            let _ = save_doc(ws, "../escape.txt", "bad", .None, false, false, false)?
+            false
+        } catch {
+            Fail { message } => message == "path escapes workspace root",
+        }
+        assert esc2
+
+        let esc3 = try {
+            create_entry(ws, "missing/../../escape2.txt", false)?
+            false
+        } catch {
+            Fail { message } => message == "path escapes workspace root",
+        }
+        assert esc3
+
+        // Symlink inside workspace pointing outside root is also rejected.
+        let link_path = std.path.join(ws, "link_out")
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "ln",
+            args: ["-s", outside.clone(), link_path.clone()],
+            cwd: ws.clone(),
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0u64,
+        })?
+        let esc4 = try {
+            let _ = open_doc(ws, "link_out")?
+            false
+        } catch {
+            Fail { message } => message == "path escapes workspace root",
+        }
+        assert esc4
+    }
+}

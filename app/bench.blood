@@ -1,0 +1,435 @@
+/// The Review room: activity bar, side panel, tabs and the quick shell drawer. Tabs and unsaved
+/// text belong to a space and survive switching away and back.
+namespace sidebench
+
+/// What a tab shows: the file, working tree against index, index against HEAD, or one commit.
+@derive(Copy, Eq, Show) pub enum Mode { File, Diff, Staged, Commit }
+
+pub struct Tab {
+    uid: u32
+    path: str
+    mode: Mode
+    /// Shown in italics; the next preview takes its place.
+    preview: bool
+    dirty: bool
+    /// Line to jump to once the text is there. 0 = none.
+    line: u32
+    hash: str
+    parent: str
+    /// Counts loads, so a slow old answer cannot replace a newer one.
+    gen: u32
+    ed: Option<Ed>
+}
+
+pub struct Bench { id: u32, tabs: Vec<Tab>, active: u32 }
+
+pub fn App.bench_ix(m: App, sid: u32) -> Option<u64> {
+    for i in 0u64..m.benches.len() { if m.benches[i].id == sid { return .Some(i) } }
+    .None
+}
+/// Bench and tab index of a tab, or none.
+pub fn App.find_tab(m: App, uid: u32) -> Option<(u64, u64)> {
+    for b in 0u64..m.benches.len() {
+        for t in 0u64..m.benches[b].tabs.len() { if m.benches[b].tabs[t].uid == uid { return .Some((b, t)) } }
+    }
+    .None
+}
+/// The tab on screen.
+pub fn App.active_tab(m: App) -> Option<u32> {
+    let b = m.bench_ix(m.space_id()) ?? m.benches.len()
+    if b == m.benches.len() || m.benches[b].active == 0u32 { .None } else { .Some(m.benches[b].active) }
+}
+pub fn App.active_path(m: App) -> str {
+    if m.find_tab(m.active_tab() ?? 0u32) is .Some((b, t)) { m.benches[b].tabs[t].path.clone() } else { "" }
+}
+pub fn App.active_mode(m: App) -> Option<Mode> {
+    if m.find_tab(m.active_tab() ?? 0u32) is .Some((b, t)) { .Some(m.benches[b].tabs[t].mode) } else { .None }
+}
+
+pub fn App.has_unsaved(m: App, sid: u32) -> bool {
+    let b = m.bench_ix(sid) ?? m.benches.len()
+    if b == m.benches.len() { return false }
+    for t in m.benches[b].tabs { if t.dirty { return true } }
+    false
+}
+
+fn App.prune_benches(mut m: App) {
+    let i = 0u64
+    while i < m.benches.len() { if m.space_ix(m.benches[i].id) is .None { let _ = m.benches.try_remove(i) } else { i += 1u64 } }
+    for s in m.lay.spaces { if m.bench_ix(s.id) is .None { m.benches.push(Bench { id: s.id, tabs: Vec.new<Tab>(), active: 0u32 }) } }
+}
+
+/// Another space is on screen.
+fn App.space_changed(mut m: App) {
+    m.scroll_to(.Tree, 0.0)
+    m.scroll_to(.Graph, 0.0)
+    m.scroll_to(.Scm, 0.0)
+    m.scroll_to(.Tabs, 0.0)
+    m.graph_reset()
+    m.files_changed()
+    m.search_again()
+    m.load_tab()
+    m.close_find()
+}
+
+/// The space points at another folder: its open tabs belonged to the old one.
+fn App.folder_changed(mut m: App, sid: u32) {
+    if m.bench_ix(sid) is .Some(b) { m.benches[b].tabs.clear(); m.benches[b].active = 0u32 }
+    if sid == m.space_id() { m.graph_reset(); m.files_changed(); m.search_again(); if m.focus == .Editor { m.focus = .None } }
+}
+
+fn App.add_tab(mut m: App, move t: Tab) {
+    let b = m.bench_ix(m.space_id()) ?? 0u64
+    let uid = t.uid
+    let spot = m.benches[b].tabs.len()
+    if t.preview { for i in 0u64..m.benches[b].tabs.len() { if m.benches[b].tabs[i].preview && !m.benches[b].tabs[i].dirty { spot = i } } }
+    if spot < m.benches[b].tabs.len() { m.benches[b].tabs[spot] = move t } else { m.benches[b].tabs.push(move t) }
+    m.show_tab(uid)
+}
+
+pub fn App.open_tab(mut m: App, path: str, mode: Mode, pin: bool, line: u32) {
+    let b = m.bench_ix(m.space_id()) ?? 0u64
+    for i in 0u64..m.benches[b].tabs.len() {
+        if m.benches[b].tabs[i].path == path && m.benches[b].tabs[i].mode == mode && mode != .Commit {
+            if pin { m.benches[b].tabs[i].preview = false }
+            if line != 0u32 { m.benches[b].tabs[i].line = line }
+            m.show_tab(m.benches[b].tabs[i].uid)
+            return
+        }
+    }
+    let uid = m.next_tab
+    m.next_tab += 1u32
+    m.add_tab(Tab { uid, path: path.clone(), mode, preview: !pin, dirty: false, line, hash: "", parent: "", gen: 0u32, ed: .None })
+}
+
+/// One file of a commit against the commit's first parent.
+pub fn App.open_commit_file(mut m: App, hash: str, parent: str, path: str) {
+    let b = m.bench_ix(m.space_id()) ?? 0u64
+    for t in m.benches[b].tabs { if t.mode == .Commit && t.hash == hash && t.path == path { m.show_tab(t.uid); return } }
+    let uid = m.next_tab
+    m.next_tab += 1u32
+    m.add_tab(Tab { uid, path: path.clone(), mode: .Commit, preview: true, dirty: false, line: 0u32, hash: hash.clone(), parent: parent.clone(), gen: 0u32, ed: .None })
+}
+
+/// Put a tab on screen and bring its text up to date.
+fn App.show_tab(mut m: App, uid: u32) {
+    let b = m.bench_ix(m.space_id()) ?? 0u64
+    if m.benches[b].active != uid { m.keep_scroll(); m.close_find() }
+    m.benches[b].active = uid
+    m.load_tab()
+    m.restore_scroll()
+    m.focus_on(.Editor)
+    m.dirty = true
+}
+
+pub fn App.pick_tab(mut m: App, uid: u32, keep: bool) {
+    if keep { if m.find_tab(uid) is .Some((b, t)) { m.benches[b].tabs[t].preview = false } }
+    if m.active_tab() != .Some(uid) { m.show_tab(uid) } else { m.focus_on(.Editor) }
+}
+
+/// Read the active tab again, unless it holds unsaved text.
+pub fn App.load_tab(mut m: App) {
+    let uid = m.active_tab() ?? 0u32
+    if m.find_tab(uid) is .Some((b, t)) {
+        if m.benches[b].tabs[t].dirty { m.jump_to_line(b, t); return }
+        m.benches[b].tabs[t].gen += 1u32
+        let gen = m.benches[b].tabs[t].gen
+        let rel = m.benches[b].tabs[t].path.clone()
+        let job = match m.benches[b].tabs[t].mode {
+            .File => core.Job.Open { rel: rel.clone() },
+            .Diff => core.Job.DiffPair { left: .Some(":./${rel}"), right: .None, rel: rel.clone() },
+            .Staged => core.Job.DiffPair { left: .Some("HEAD:./${rel}"), right: .Some(":./${rel}"), rel: rel.clone() },
+            .Commit => {
+                let parent = m.benches[b].tabs[t].parent.clone()
+                core.Job.DiffPair { left: if parent.is_empty() { .None } else { .Some("${parent}:./${rel}") }, right: .Some("${m.benches[b].tabs[t].hash}:./${rel}"), rel: rel.clone() }
+            }
+        }
+        m.job(.Load { tab: uid, gen }, move job)
+    }
+}
+
+/// After a git command every diff on screen may have changed.
+fn App.reload_after_git(mut m: App) { if !(m.active_mode() is .Some(.File) | .None) { m.load_tab() } }
+
+fn App.on_loaded(mut m: App, sid: u32, uid: u32, gen: u32, move done: core.Done) {
+    let (b, t) = m.find_tab(uid) ?? (m.benches.len(), 0u64)
+    if b == m.benches.len() || m.benches[b].tabs[t].gen != gen || m.benches[b].tabs[t].dirty { return }
+    if done is .Failed(why) { m.say("Open failed: ${why}"); return }
+    match move done {
+        .Opened(doc) => m.put_text(b, t, .None, .Some(move doc), ""),
+        .Pair { left, right, doc } => m.put_text(b, t, .Some(left ?? ""), move doc, right ?? ""),
+        _ => {}
+    }
+    m.jump_to_line(b, t)
+}
+
+pub fn App.save_tab(mut m: App, force: bool) {
+    let uid = m.active_tab() ?? 0u32
+    let (b, t) = m.find_tab(uid) ?? (m.benches.len(), 0u64)
+    if b == m.benches.len() { return }
+    let mode = m.benches[b].tabs[t].mode
+    if mode == .Staged || mode == .Commit { return }
+    let path = m.benches[b].tabs[t].path.clone()
+    if m.benches[b].tabs[t].ed is .Some(e) {
+        if e.readonly { return }
+        m.job(.Save { tab: uid, path: path.clone() }, .Save {
+            rel: path.clone(), text: e.right.text(), expected_hash: if force { .None } else { .Some(e.hash.clone()) }, crlf: e.crlf, has_bom: e.bom, format: true,
+        })
+    }
+}
+
+fn App.on_saved(mut m: App, sid: u32, uid: u32, path: str, move done: core.Done) {
+    if done is .Failed(why) { m.say("Save failed: ${why}"); return }
+    let (b, t) = m.find_tab(uid) ?? (m.benches.len(), 0u64)
+    if b == m.benches.len() { return }
+    match move done {
+        .Saved(.Conflict { disk_text, disk_hash }) => m.set_conflict(b, t, .Some((move disk_text, move disk_hash))),
+        .Saved(.Saved { text, hash, formatted }) => {
+            m.set_conflict(b, t, .None)
+            m.saved_text(b, t, move text, move hash, formatted)
+            m.say(if formatted { "Saved + formatted ${path}" } else { "Saved ${path}" })
+            m.refresh(sid, true, true)
+        }
+        _ => {}
+    }
+}
+
+pub fn App.close_tab(mut m: App, uid: u32) {
+    if m.find_tab(uid) is .Some((b, t)) {
+        if m.benches[b].tabs[t].dirty {
+            m.ask("Unsaved changes", "Close \"${m.benches[b].tabs[t].path}\" and discard unsaved edits?", "OK", .CloseTab { tab: uid })
+        } else { m.drop_tab(uid) }
+    }
+}
+
+pub fn App.drop_tab(mut m: App, uid: u32) {
+    if m.find_tab(uid) is .Some((b, t)) {
+        let _ = m.benches[b].tabs.try_remove(t)
+        m.dirty = true
+        if m.benches[b].active != uid { return }
+        let n = m.benches[b].tabs.len()
+        m.benches[b].active = if n == 0u64 { 0u32 } else { m.benches[b].tabs[std.num.min(t, n - 1u64)].uid }
+        m.close_find()
+        if n == 0u64 { if m.focus == .Editor { m.focus = .None } } else { m.load_tab(); m.restore_scroll() }
+    }
+}
+
+// ---- drawing ----
+
+pub const ACTIVITY_W: f32 = 44.0
+pub const TABS_H: f32 = 34.0
+pub const CRUMBS_H: f32 = 22.0
+
+pub fn App.side_w(m: App) -> f32 { snap(m.prefs.get("sb.review.sideW", 268.0, 180.0, 520.0)) }
+/// Height of the room without the drawer.
+pub fn App.body_h(m: App) -> f32 { m.stage(.Review).h - (if m.drawer { m.drawer_h() } else { 0.0 }) }
+
+/// Everything right of the side panel, below the top bar and above the drawer.
+pub fn App.editor_area(m: App) -> ui.Rect {
+    let s = m.stage(.Review)
+    let x = s.x + ACTIVITY_W + (if m.side { m.side_w() + 1.0 } else { 0.0 })
+    ui.Rect.new(x, s.y, std.f32.max(0.0, s.x + s.w - x), m.body_h())
+}
+
+fn view_review(m: App, mut f: Frame, s: ui.Rect) {
+    let h = m.body_h()
+    f.fill(s.x, s.y, ACTIVITY_W, h, rgb(ACTIVITY))
+    f.fill(s.x + ACTIVITY_W - 1.0, s.y, 1.0, h, veil(LINE))
+    let y = s.y + 4.0
+    for v in [(ReviewView.Explorer, IC_FILES, "Explorer (Alt+Shift+E)"), (.Search, IC_SEARCH, "Search (Alt+Shift+F)"), (.Git, IC_BRANCH, "Source Control (Alt+Shift+G)")] {
+        let r = ui.Rect.new(s.x, y, ACTIVITY_W, 42.0)
+        let hot = f.spot(r, .View(v.0), v.2)
+        let on = m.side && m.view == v.0
+        if on { f.fill(s.x, y, 2.0, 42.0, rgb(FOCUS)) }
+        f.icon(r.x, y, ACTIVITY_W, 42.0, v.1, 21.0, rgb(if on || hot { 0xFFFFFF } else { MUTED }))
+        if v.0 == .Git {
+            let n = m.dirty_count(m.space_id())
+            if n > 0u64 {
+                let t = if n > 99u64 { "99+" } else { "${n}" }
+                let bi = ink(0xFFFFFF, 9.0, .Mono)
+                let bw = std.f32.max(16.0, f.width(t, bi) + 8.0)
+                f.lift()
+                f.round(ui.Rect.new(s.x + ACTIVITY_W - 5.0 - bw, y + 20.0, bw, 16.0), 8.0, rgb(ACCENT))
+                let _ = f.text(s.x + ACTIVITY_W - 5.0 - bw, y + 20.0, bw, 16.0, t, bi.centered())
+            }
+        }
+        y += 44.0
+    }
+    if m.side {
+        let r = ui.Rect.new(s.x + ACTIVITY_W, s.y, m.side_w(), h)
+        f.fill(r.x, r.y, r.w, r.h, rgb(RAIL))
+        f.clip(r)
+        match m.view {
+            .Explorer => view_tree(m, mut f, r),
+            .Search => view_search(m, mut f, r),
+            .Git => {
+                let top = snap(r.h * m.prefs.get("sb.review.gitPct", 52.0, 22.0, 78.0) / 100.0)
+                f.clip(ui.Rect.new(r.x, r.y, r.w, top))
+                view_scm(m, mut f, ui.Rect.new(r.x, r.y, r.w, top))
+                f.unclip()
+                f.clip(ui.Rect.new(r.x, r.y + top + 1.0, r.w, r.h - top - 1.0))
+                view_graph(m, mut f, ui.Rect.new(r.x, r.y + top + 1.0, r.w, r.h - top - 1.0))
+                f.unclip()
+                handle(mut f, ui.Rect.new(r.x, r.y + top, r.w, 1.0), false, .GitEdge)
+            }
+        }
+        f.unclip()
+        handle(mut f, ui.Rect.new(r.x + r.w, r.y, 1.0, r.h), true, .SideEdge)
+    }
+    view_editor_column(m, mut f, m.editor_area())
+    if m.drawer {
+        let dy = s.y + h
+        f.lift()
+        f.fill(s.x, dy, s.w, DRAWER_HEAD, rgb(RAIL))
+        f.fill(s.x, dy + DRAWER_HEAD - 1.0, s.w, 1.0, veil(LINE))
+        let _ = f.text(s.x + 10.0, dy, s.w - 80.0, DRAWER_HEAD, "TERMINAL · ${m.lay.spaces[m.six()].name}", ink(INK_2, 10.5, .Mono))
+        let _ = tool_button(mut f, s.x + s.w - 10.0, dy + 2.0, "Close", .Drawer)
+        view_term(m, mut f, QUICK + m.space_id(), true)
+        handle(mut f, ui.Rect.new(s.x, dy, s.w, 1.0), false, .DrawerEdge)
+    }
+}
+
+/// Small framed button that ends at `right`. Returns its width.
+fn tool_button(mut f: Frame, right: f32, y: f32, label: str, act: Act) -> f32 {
+    let i = ink(INK_2, 11.0)
+    let w = f.width(label, i) + 18.0
+    let r = ui.Rect.new(right - w, y, w, 22.0)
+    let hot = f.spot(r, act, label)
+    f.boxed(r, 4.0, rgb(if hot { HOVER } else { RAISED }), veil(LINE))
+    let _ = f.text(r.x, r.y, w, 22.0, label, Ink { color: rgb(if hot { INK } else { INK_2 }), ..i.centered() })
+    w
+}
+
+/// A thin line you can drag, blue while the pointer is on it. `row` = it separates left and right.
+fn handle(mut f: Frame, r: ui.Rect, row: bool, act: Act) {
+    f.lift()
+    f.fill(r.x, r.y, r.w, r.h, veil(LINE))
+    let grip = if row { ui.Rect.new(r.x - 3.0, r.y, 7.0, r.h) } else { ui.Rect.new(r.x, r.y - 3.0, r.w, 7.0) }
+    if f.spot(grip, act, "Drag to resize · Double-click to reset", if row { .ResizeEW } else { .ResizeNS }) || f.pressed == act {
+        f.fill(r.x, r.y, if row { 2.0 } else { r.w }, if row { r.h } else { 2.0 }, rgb(FOCUS))
+    }
+    f.lift()
+}
+
+/// VS Code's note behind the name of a diff tab.
+fn tab_note(t: Tab) -> str {
+    match t.mode {
+        .File => "",
+        .Diff => "(Working Tree)",
+        .Staged => "(Index)",
+        .Commit => if t.parent.is_empty() { "(${short(t.hash)})" } else { "(${short(t.parent)}) ↔ ${base_name(t.path)} (${short(t.hash)})" },
+    }
+}
+
+pub fn base_name(p: str) -> str { let i = p.rfind("/") ?? p.len(); if i == p.len() { p.clone() } else { p[i + 1u64..p.len()].clone() } }
+pub fn dir_name(p: str) -> str { let i = p.rfind("/") ?? 0u64; p[0u64..i].clone() }
+
+fn tab_w(f: Frame, t: Tab) -> f32 {
+    let w = 12.0 + f.width(base_name(t.path), ink(INK, 12.0)) + 6.0 + 18.0 + 10.0
+    let note = tab_note(t)
+    if !note.is_empty() { w += f.width(note, ink(INK, 11.0)) + 6.0 }
+    if t.mode == .Commit || t.mode == .Staged { w += 20.0 }
+    if t.dirty { w += 13.0 }
+    w
+}
+
+fn view_editor_column(m: App, mut f: Frame, r: ui.Rect) {
+    let b = m.bench_ix(m.space_id()) ?? m.benches.len()
+    if b == m.benches.len() { return }
+    f.lift()
+    f.fill(r.x, r.y, r.w, TABS_H, rgb(RAIL))
+    f.fill(r.x, r.y + TABS_H - 1.0, r.w, 1.0, veil(LINE))
+    let mode = m.active_mode()
+    let right = view_tools(m, mut f, r, mode)
+    // Tabs
+    let bar = ui.Rect.new(r.x, r.y, std.f32.max(0.0, right - r.x - 4.0), TABS_H)
+    let total: f32 = 0.0
+    for t in m.benches[b].tabs { total += tab_w(f, t) }
+    let max = std.f32.max(0.0, total - bar.w)
+    f.wheels.push(Wheel { r: bar, id: .Tabs, max, page: bar.w })
+    f.clip(bar)
+    let x = bar.x - std.f32.min(m.scroll[ScrollId.Tabs.ix()], max)
+    for t in m.benches[b].tabs {
+        let w = tab_w(f, t)
+        let on = t.uid == m.benches[b].active
+        let tr = ui.Rect.new(x, r.y, w, TABS_H - 1.0)
+        let hot = f.spot(tr, .Tab(t.uid), t.path)
+        if on { f.fill(x, r.y, w, TABS_H, rgb(CANVAS)); f.fill(x, r.y, w, 1.5, rgb(ACCENT)) } else if hot { f.fill(x, r.y, w, TABS_H - 1.0, rgb(RAISED)) }
+        f.fill(x + w - 1.0, r.y, 1.0, TABS_H, veil(LINE))
+        let color = if t.dirty || t.mode != .File { 0xE2C08Du32 } else if on { 0xFFFFFFu32 } else if hot { 0xCCCCCCu32 } else { MUTED }
+        let tx = x + 12.0
+        tx += f.text(tx, r.y, w, TABS_H, base_name(t.path), Ink { italic: t.preview, ..ink(color, 12.0) }) + 6.0
+        let note = tab_note(t)
+        if !note.is_empty() { tx += f.text(tx, r.y, w, TABS_H, note, Ink { color: rgb(0x9D9D9D, 0.8), size: 11.0 }) + 6.0 }
+        if t.mode == .Commit || t.mode == .Staged { f.icon(tx, r.y, 14.0, TABS_H, IC_LOCK, 12.0, rgb(color, 0.7)); tx += 20.0 }
+        if t.dirty { f.dot(tx + 3.5, r.y + TABS_H / 2.0, 7.0, rgb(0xE2C08D)); tx += 13.0 }
+        let cr = ui.Rect.new(tx, r.y + 8.0, 18.0, 18.0)
+        let over = f.spot(cr, .CloseTab(t.uid), "Close tab")
+        if over { f.round(cr, 4.0, rgb(HOVER)) }
+        let _ = f.text(cr.x, cr.y, 18.0, 18.0, "×", ink(if over { INK } else { MUTED }, 13.0).centered())
+        x += w
+    }
+    f.unclip()
+    let y = r.y + TABS_H
+    let path = m.active_path()
+    if m.benches[b].active == 0u32 { view_empty(m, mut f, ui.Rect.new(r.x, y, r.w, r.h - TABS_H)); return }
+    // Breadcrumbs
+    f.fill(r.x, y + CRUMBS_H - 1.0, r.w, 1.0, veil(LINE))
+    f.clip(ui.Rect.new(r.x, y, r.w, CRUMBS_H))
+    let cx = r.x + 12.0
+    let from = 0u64
+    loop {
+        let rest = path[from..path.len()]
+        let cut = rest.find("/") ?? rest.len()
+        let last = cut == rest.len()
+        cx += f.text(cx, y, 600.0, CRUMBS_H - 1.0, rest[0u64..cut], ink(if last { 0xCCCCCC } else { 0x9D9D9D }, 12.0)) + 3.0
+        if last { break }
+        f.icon(cx, y, 10.0, CRUMBS_H - 1.0, IC_RIGHT, 10.0, rgb(0x9D9D9D, 0.6))
+        cx += 13.0
+        from += cut + 1u64
+    }
+    f.unclip()
+    view_editor(m, mut f, m.code_area())
+}
+
+/// The part of the window the code itself fills: below tabs, path and the conflict bar.
+pub fn App.code_area(m: App) -> ui.Rect {
+    let r = m.editor_area()
+    let top = TABS_H + CRUMBS_H + (if m.in_conflict() { CONFLICT_H } else { 0.0 })
+    ui.Rect.new(r.x, r.y + top, r.w, std.f32.max(0.0, r.h - top))
+}
+pub const CONFLICT_H: f32 = 35.0
+
+/// The buttons at the right end of the tab bar. Returns where they start.
+fn view_tools(m: App, mut f: Frame, r: ui.Rect, mode: Option<Mode>) -> f32 {
+    let x = r.x + r.w - 8.0 - 26.0
+    let y = r.y + 4.0
+    let _ = f.icon_button(x, y, 26.0, IC_TERMINAL, "Toggle Terminal (${hint(m, "J")})", .Drawer, m.drawer)
+    let .Some(k) = mode else { return x }
+    x -= 30.0
+    let _ = f.icon_button(x, y, 26.0, IC_MAP, "Toggle Minimap", .Ed(.Minimap), m.ed_view.minimap)
+    if k == .File { return x }
+    if k != .Commit { x -= 30.0; let _ = f.icon_button(x, y, 26.0, IC_GO_TO_FILE, "Open File", .Ed(.OpenFile)) }
+    if k == .Diff { x -= 30.0; let _ = f.icon_button(x, y, 26.0, IC_ADD, "Stage Change at Cursor", .Ed(.StageHunk)) }
+    x -= 30.0
+    let _ = f.icon_button(x, y, 26.0, if m.ed_view.inline { IC_DIFF_SPLIT } else { IC_DIFF_SINGLE }, if m.ed_view.inline { "Toggle Side-by-Side View" } else { "Toggle Inline View" }, .Ed(.Layout))
+    x -= 30.0
+    let _ = f.icon_button(x, y, 26.0, if m.ed_view.collapse { IC_UNFOLD } else { IC_FOLD }, if m.ed_view.collapse { "Show Unchanged Regions" } else { "Collapse Unchanged Regions" }, .Ed(.Collapse), m.ed_view.collapse)
+    x -= 30.0
+    let _ = f.icon_button(x, y, 26.0, IC_ARROW_DOWN, "Next Change (Alt+F5)", .Ed(.Next))
+    x -= 30.0
+    let _ = f.icon_button(x, y, 26.0, IC_ARROW_UP, "Previous Change (Shift+Alt+F5)", .Ed(.Prev))
+    x
+}
+
+fn view_empty(m: App, mut f: Frame, r: ui.Rect) {
+    let y = r.y + std.f32.max(12.0, (r.h - 160.0) / 2.0)
+    let _ = f.text(r.x, y, r.w, 22.0, m.lay.spaces[m.six()].name, Ink { color: rgb(0xCCCCCC), size: 15.0, face: .Semi, align: .Center })
+    y += 42.0
+    let mid = r.x + r.w / 2.0
+    for k in [("Quick Open", "P"), ("Source Control", "Shift+G"), ("Search in Files", "Shift+F"), ("Toggle Terminal", "J")] {
+        let _ = f.text(mid - 208.0, y, 200.0, 20.0, k.0, ink(0x9D9D9D, 12.0).right())
+        let _ = f.kbd(mid + 8.0, y + 10.0, hint(m, k.1))
+        y += 30.0
+    }
+}

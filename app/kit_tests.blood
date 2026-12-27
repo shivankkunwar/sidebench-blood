@@ -1,0 +1,59 @@
+/// Tests drive the app without a window: real events in, the frame it would draw out.
+namespace sidebench
+
+/// A desk with one space on `cwd`, already drawn once.
+fn desk_on(cwd: str) -> Desk {
+    let m = ui.terminal.CellMetrics.default_mono()
+    let f = ui.FACE_MONO
+    let app = App.new(core.Layout.initial(cwd), core.Prefs.empty(), TermFont { m, face: f, bold: f, italic: f, bold_italic: f })
+    app.mac = false
+    app.start(1_000_000_000u64)
+    let d = Desk.new(move app, Gauge.fixed())
+    d.draw()
+    d
+}
+
+fn Desk.click_on(mut d: Desk, name: str) {
+    d.draw()
+    let .Some(p) = d.seek(name) else { assert name == "not on screen: ${d.dump()}"; return }
+    d.tap(p.0, p.1, 0u32, 1u32)
+}
+fn Desk.keys(mut d: Desk, s: str) {
+    let (code, mods) = chord(s, false)
+    assert code != 0i32
+    d.press(code, mods)
+    d.draw()
+}
+fn Desk.typing(mut d: Desk, s: str) {
+    for c in scalars(s) { if c == 32u32 { d.press(KEY_SPACE, 0u32) } else { d.on_host(event(ui.engine.EV_TEXT, 0u32, 0i32, c.to_i32()), "") } }
+    d.draw()
+}
+/// Take the jobs the app asked for since the last call.
+fn Desk.asked(mut d: Desk) -> Vec<core.Job> {
+    let out = Vec.new<core.Job>()
+    let all = std.mem.replace(mut d.app.out, Vec.new<Out>())
+    for o in move all { if move o is .Job { job, .. } { out.push(move job) } }
+    out
+}
+
+test "two rooms and their shortcut" {
+    let d = desk_on("/work/demo")
+    assert d.shows("demo")
+    assert d.shows("shell #")
+    d.click_on("Review")
+    assert d.app.reviewing()
+    assert d.shows("Quick Open")
+    d.keys("alt+e")
+    assert !d.app.reviewing()
+}
+
+test "splitting and closing panes" {
+    let d = desk_on("/work/demo")
+    assert d.app.terms.len() == 1u64
+    d.click_on("Split R")
+    d.keys("alt+shift+d")
+    assert d.app.terms.len() == 3u64
+    assert d.app.slots.len() == 3u64
+    d.keys("alt+w")
+    assert d.app.terms.len() == 2u64
+}

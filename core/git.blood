@@ -1,0 +1,797 @@
+namespace core
+
+@derive(Eq, Show)
+pub struct ChangedFile {
+    pub path: str,
+    pub staged: u8 = 0u8,
+    pub unstaged: u8 = 0u8,
+    pub untracked: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct RepoStatus {
+    pub is_repo: bool = false,
+    pub branch: str = "",
+    pub head_oid: str = "",
+    pub ahead: u32 = 0u32,
+    pub behind: u32 = 0u32,
+    pub upstream: Option<str> = .None,
+    pub files: Vec<ChangedFile> = [],
+}
+
+@derive(Eq, Show)
+pub struct CommitRow {
+    pub hash: str,
+    pub short_hash: str,
+    pub parents: Vec<str>,
+    pub author: str,
+    pub relative_time: str,
+    pub refs: Vec<str>,
+    pub is_head: bool,
+    pub subject: str,
+    pub lane: u32,
+    pub incoming_lanes: Vec<u32>,
+    pub pass_lanes: Vec<u32>,
+    pub parent_lanes: Vec<u32>,
+}
+
+@derive(Eq, Show)
+pub struct CommitFile {
+    pub status: u8,
+    pub path: str,
+}
+
+@derive(Eq, Show)
+pub struct BranchInfo {
+    pub name: str,
+    pub current: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SyncOp {
+    Fetch,
+    Pull,
+    Push,
+    Publish,
+    Sync,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommitAction {
+    Message,
+    CreateBranch,
+    CreateTag,
+    CheckoutDetached,
+    CherryPick,
+}
+
+// Run git with `-c core.quotepath=off`, `GIT_TERMINAL_PROMPT=0`, and `GIT_OPTIONAL_LOCKS=0` for
+// reads, while inheriting the host environment and needing only shareable `std.sys.Process` (so
+// `run_job` can run inside `std.tasks` worker `fork`s without non-shareable `std.sys.Env`).
+priv fn git_cmd(cwd: str, move args: Vec<str>, read_only: bool) -> std.sys.Command {
+    // Reads never ask for a password, so they skip the extra `env` process.
+    if read_only || std.os.target() is .Windows {
+        let full_args: Vec<str> = Vec.with_capacity(args.len() + 7u64)
+        if read_only {
+            full_args.push("--no-optional-locks")
+        }
+        full_args.push("-c")
+        full_args.push("core.quotepath=off")
+        full_args.push("-c")
+        full_args.push("credential.interactive=never")
+        full_args.push("-c")
+        full_args.push("core.askPass=")
+        for a in move args {
+            full_args.push(move a)
+        }
+        return std.sys.Command {
+            program: "git",
+            args: full_args,
+            cwd: cwd.clone(),
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0u64,
+        }
+    }
+    let full_args: Vec<str> = Vec.with_capacity(args.len() + 5u64)
+    full_args.push("GIT_TERMINAL_PROMPT=0")
+    full_args.push("git")
+    full_args.push("-c")
+    full_args.push("core.quotepath=off")
+    for a in move args {
+        full_args.push(move a)
+    }
+    std.sys.Command {
+        program: "env",
+        args: full_args,
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+}
+
+priv fn exit_ok(s: std.sys.Exit) -> bool {
+    match s {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+priv fn run_git_raw(cwd: str, move args: Vec<str>, read_only: bool) -> std.sys.BytesOutput needs { std.sys.Process } fails { Fail } {
+    let cmd = git_cmd(cwd, move args, read_only)
+    try {
+        std.sys.run_bytes(cmd, 0u64)?
+    } catch {
+        e => fail Fail { message: "failed to run git: ${io_text(e)}" },
+    }
+}
+
+priv fn run_git(cwd: str, move args: Vec<str>, read_only: bool) -> Vec<u8> needs { std.sys.Process } fails { Fail } {
+    let sub: str = if args.len() > 0u64 { args[0u64].clone() } else { "" }
+    let out = run_git_raw(cwd, move args, read_only)?
+    if !exit_ok(out.status) {
+        let stderr = std.sys.decode_utf8_lossy(out.stderr).trim()
+        if stderr.is_empty() {
+            fail Fail { message: "git ${sub} failed" }
+        }
+        fail Fail { message: stderr }
+    }
+    out.stdout
+}
+
+// Streams stdin via PipeChild so large payloads interleave non-blocking stdout/stderr drains.
+priv fn run_git_stdin(cwd: str, move args: Vec<str>, stdin_bytes: [u8]) -> str needs { std.sys.Process } fails { Fail } {
+    let cmd = git_cmd(cwd, move args, false)
+    let child = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        e => fail Fail { message: "failed to spawn git: ${io_text(e)}" },
+    }
+    let write_err: Option<str> = try {
+        child.write_all(stdin_bytes)?
+        .None
+    } catch {
+        e => .Some("failed to write git stdin: ${io_text(e)}"),
+    }
+    if write_err is .Some(msg) {
+        std.sys.PipeChild.abort(move child)
+        fail Fail { message: msg }
+    }
+    let out = try {
+        std.sys.PipeChild.close(move child)?
+    } catch {
+        e => fail Fail { message: "failed to wait on git: ${io_text(e)}" },
+    }
+    if !exit_ok(out.status) {
+        let stderr = out.stderr.trim()
+        if stderr.is_empty() {
+            fail Fail { message: "git command failed" }
+        }
+        fail Fail { message: stderr }
+    }
+    out.stdout
+}
+
+priv fn repo_prefix(cwd: str) -> str needs { std.sys.Process } {
+    let cmd = git_cmd(cwd, ["rev-parse", "--show-prefix"], true)
+    try {
+        let out = std.sys.run_bytes(cmd, 0u64)?
+        if exit_ok(out.status) {
+            std.sys.decode_utf8_lossy(out.stdout).trim()
+        } else {
+            ""
+        }
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+}
+
+/// The repo root containing `cwd`, or `cwd` itself when not inside a repo.
+pub fn toplevel_or_self(cwd: str) -> str needs { std.sys.Process } {
+    try {
+        let out = run_git(cwd, ["rev-parse", "--show-toplevel"], true)?
+        let top = std.sys.decode_utf8_lossy(out).trim()
+        if top.is_empty() {
+            cwd.clone()
+        } else if std.os.target() is .Windows {
+            top.replace("/", "\\")
+        } else {
+            top
+        }
+    } catch {
+        Fail { .. } => cwd.clone(),
+    }
+}
+
+pub fn status(cwd: str) -> RepoStatus needs { std.sys.Process } fails { Fail } {
+    let out = run_git_raw(
+        cwd,
+        ["status", "--porcelain=v2", "-z", "--branch", "--no-renames", "-unormal"],
+        true,
+    )?
+    if !exit_ok(out.status) {
+        return RepoStatus {}
+    }
+
+    let prefix = repo_prefix(cwd)
+    let branch: str = ""
+    let head_oid: str = ""
+    let ahead: u32 = 0u32
+    let behind: u32 = 0u32
+    let upstream: Option<str> = .None
+    let files: Vec<ChangedFile> = []
+
+    let raw = out.stdout.view_of()
+    let start: u64 = 0u64
+    let n = raw.len
+    while start < n {
+        let end = start
+        while end < n && raw[end] != 0u8 {
+            end = end + 1u64
+        }
+        if end > start {
+            let line = std.text.from_utf8_lossy(raw[start..end])
+            if line.starts_with("# branch.oid ") {
+                head_oid = line[13u64..line.len()].trim()
+            } else if line.starts_with("# branch.head ") {
+                branch = line[14u64..line.len()].trim()
+            } else if line.starts_with("# branch.upstream ") {
+                upstream = .Some(line[18u64..line.len()].trim())
+            } else if line.starts_with("# branch.ab ") {
+                let rest = line[12u64..line.len()]
+                let parts = std.text.split_whitespace(rest)
+                if parts.len() >= 1u64 && parts[0u64].starts_with("+") {
+                    let s = parts[0u64][1u64..parts[0u64].len()]
+                    ahead = try { std.num.parse_u32(s)? } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => 0u32,
+                    }
+                }
+                if parts.len() >= 2u64 && parts[1u64].starts_with("-") {
+                    let s = parts[1u64][1u64..parts[1u64].len()]
+                    behind = try { std.num.parse_u32(s)? } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => 0u32,
+                    }
+                }
+            } else if line.starts_with("? ") {
+                let raw_path = line[2u64..line.len()].clone()
+                if strip_prefix_opt(raw_path, prefix) is .Some(path) {
+                    files.push(ChangedFile {
+                        path,
+                        staged: 0u8,
+                        unstaged: 63u8,
+                        untracked: true,
+                    })
+                }
+            } else if line.starts_with("1 ") || line.starts_with("u ") {
+                let target_spaces: u64 = if line.starts_with("1 ") { 8u64 } else { 10u64 }
+                let spaces: u64 = 0u64
+                let path_start: Option<u64> = .None
+                let lb: [u8] = line
+                for i in 0u64..lb.len {
+                    if lb[i] == 32u8 {
+                        spaces = spaces + 1u64
+                        if spaces == target_spaces {
+                            path_start = .Some(i + 1u64)
+                            break
+                        }
+                    }
+                }
+                if path_start is .Some(ps) {
+                    if ps <= line.len() && line.len() >= 4u64 {
+                        let raw_path = line[ps..line.len()].clone()
+                        if strip_prefix_opt(raw_path, prefix) is .Some(path) {
+                            let xb = lb[2u64]
+                            let yb = lb[3u64]
+                            files.push(ChangedFile {
+                                path,
+                                staged: if xb == 46u8 { 0u8 } else { xb },
+                                unstaged: if yb == 46u8 { 0u8 } else { yb },
+                                untracked: false,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        start = end + 1u64
+    }
+
+    RepoStatus {
+        is_repo: true,
+        branch,
+        head_oid,
+        ahead,
+        behind,
+        upstream,
+        files,
+    }
+}
+
+/// Reads a blob through git's smudge/EOL filters, stripping any UTF-8 BOM to match `open_doc`.
+pub fn read_blob(cwd: str, rev_spec: str) -> Option<str> needs { std.sys.Process } fails { Fail } {
+    let cmd = git_cmd(cwd, ["cat-file", "--filters", rev_spec.clone()], true)
+    let out = try {
+        std.sys.run_bytes(cmd, 0u64)?
+    } catch {
+        e => fail Fail { message: "failed to run git cat-file: ${io_text(e)}" },
+    }
+    if !exit_ok(out.status) {
+        return .None
+    }
+    let raw = out.stdout.view_of()
+    let body: [u8] = if has_utf8_bom(raw) { raw[3u64..raw.len] } else { raw }
+    let text = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => fail Fail { message: "binary or non-UTF-8 file in git object" },
+    }
+    .Some(text.replace("\r\n", "\n"))
+}
+
+/// Replaces the staged index blob for `rel`, preserving existing index CRLF and UTF-8 BOM.
+pub fn set_index(cwd: str, rel: str, content: str) needs { std.sys.Process } fails { Fail } {
+    let raw_spec = ":./${rel}"
+    let raw_index: Vec<u8> = try {
+        let out = std.sys.run_bytes(git_cmd(cwd, ["cat-file", "blob", raw_spec], true), 0u64)?
+        if exit_ok(out.status) { out.stdout } else { [] }
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let raw_view = raw_index.view_of()
+    let has_bom = has_utf8_bom(raw_view)
+    let has_crlf = bytes_have_crlf(raw_view)
+
+    let normalized_lf = content.replace("\r\n", "\n")
+    let encoded_body = if has_crlf {
+        normalized_lf.replace("\n", "\r\n")
+    } else {
+        normalized_lf
+    }
+    let payload = std.bytes.Bytes.with_capacity(encoded_body.len() + 3u64)
+    if has_bom {
+        payload.push_byte(0xEFu8)
+        payload.push_byte(0xBBu8)
+        payload.push_byte(0xBFu8)
+    }
+    payload.push_str(encoded_body)
+
+    let path_arg = "--path=${rel}"
+    let sha_out = run_git_stdin(cwd, ["hash-object", "-w", "--stdin", path_arg], payload.view_of())?
+    let sha = sha_out.trim()
+
+    let ls_bytes: Vec<u8> = try {
+        run_git(cwd, ["ls-files", "-s", "--", rel.clone()], true)?
+    } catch {
+        Fail { .. } => [],
+    }
+    let ls_text = std.sys.decode_utf8_lossy(ls_bytes)
+    let ls_parts = std.text.split_whitespace(ls_text)
+    let mode: str = if ls_parts.len() > 0u64 {
+        let m = ls_parts[0u64]
+        if m == "100755" || m == "100644" || m == "120000" {
+            m.clone()
+        } else {
+            "100644"
+        }
+    } else {
+        "100644"
+    }
+
+    let prefix = repo_prefix(cwd)
+    let repo_path = "${prefix}${rel}"
+    let cacheinfo = "${mode},${sha},${repo_path}"
+    let _ = run_git(cwd, ["update-index", "--add", "--cacheinfo", cacheinfo], false)?
+}
+
+pub fn stage(cwd: str, rel: str) needs { std.sys.Process } fails { Fail } {
+    if rel.is_empty() {
+        let _ = run_git(cwd, ["add", "-A"], false)?
+    } else {
+        let _ = run_git(cwd, ["add", "--", rel.clone()], false)?
+    }
+}
+
+pub fn unstage(cwd: str, rel: str) needs { std.sys.Process } fails { Fail } {
+    let has_head: bool = try {
+        let out = std.sys.run_bytes(git_cmd(cwd, ["rev-parse", "--verify", "HEAD"], true), 0u64)?
+        exit_ok(out.status)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if rel.is_empty() {
+        if has_head {
+            let _ = run_git(cwd, ["reset", "HEAD"], false)?
+        } else {
+            let _ = run_git(cwd, ["rm", "-r", "--cached", "--ignore-unmatch", "."], false)?
+        }
+    } else if has_head {
+        let _ = run_git(cwd, ["reset", "HEAD", "--", rel.clone()], false)?
+    } else {
+        let _ = run_git(cwd, ["rm", "--cached", "--", rel.clone()], false)?
+    }
+}
+
+pub fn discard(cwd: str, rel: str, untracked: bool) needs { std.sys.Process, std.sys.Fs } fails { Fail } {
+    if untracked {
+        let full = std.path.join(cwd, rel)
+        try {
+            std.sys.Fs.remove(full)?
+        } catch {
+            e => fail Fail { message: "failed to remove ${rel}: ${io_text(e)}" },
+        }
+    } else {
+        let _ = run_git(cwd, ["checkout", "--", rel.clone()], false)?
+    }
+}
+
+pub fn commit(cwd: str, message: str, stage_all_if_none: bool) -> str needs { std.sys.Process } fails { Fail } {
+    let trimmed = message.trim()
+    if trimmed.is_empty() {
+        fail Fail { message: "commit message is empty" }
+    }
+    if stage_all_if_none {
+        let st = status(cwd)?
+        let has_staged = false
+        for f in st.files {
+            if f.staged != 0u8 {
+                has_staged = true
+                break
+            }
+        }
+        if !has_staged {
+            let _ = run_git(cwd, ["add", "-A"], false)?
+        }
+    }
+    let msg_bytes: [u8] = trimmed
+    let out = run_git_stdin(cwd, ["commit", "-F", "-"], msg_bytes)?
+    out.trim()
+}
+
+pub fn log_graph(cwd: str, limit: u64) -> Vec<CommitRow> needs { std.sys.Process } fails { Fail } {
+    let clamped = std.num.clamp(limit, 1u64, 500u64)
+    let n_str = "${clamped}"
+    let cmd = git_cmd(
+        cwd,
+        [
+            "log",
+            "-n",
+            n_str,
+            "--all",
+            "--topo-order",
+            "-z",
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ar%x1f%D%x1f%s",
+        ],
+        true,
+    )
+    let out = try {
+        std.sys.run_bytes(cmd, 0u64)?
+    } catch {
+        e => fail Fail { message: "failed to run git log: ${io_text(e)}" },
+    }
+    if !exit_ok(out.status) {
+        return []
+    }
+
+    let rows: Vec<CommitRow> = []
+    let active_lanes: Vec<Option<str>> = []
+
+    let raw = out.stdout.view_of()
+    let start: u64 = 0u64
+    let total = raw.len
+    while start < total {
+        let end = start
+        while end < total && raw[end] != 0u8 {
+            end = end + 1u64
+        }
+        if end > start {
+            let text = std.text.from_utf8_lossy(raw[start..end])
+            let parts = text.split("\x1f")
+            if parts.len() >= 7u64 {
+                let hash = parts[0u64].clone()
+                let short_hash = parts[1u64].clone()
+                let parents = std.text.split_whitespace(parts[2u64])
+                let author = parts[3u64].clone()
+                let relative_time = parts[4u64].clone()
+                let raw_refs = parts[5u64]
+                let is_head = false
+                let refs: Vec<str> = []
+                for r_raw in raw_refs.split(",") {
+                    let r = r_raw.trim()
+                    if r == "HEAD" || r.starts_with("HEAD -> ") {
+                        is_head = true
+                    }
+                    if !r.is_empty() {
+                        if r.starts_with("HEAD -> ") {
+                            refs.push(r[8u64..r.len()].clone())
+                        } else {
+                            refs.push(r)
+                        }
+                    }
+                }
+                let subject = parts[6u64].clone()
+
+                let incoming_lanes: Vec<u32> = []
+                for i in 0u64..active_lanes.len() {
+                    if active_lanes[i] is .Some(slot) {
+                        if slot == hash {
+                            incoming_lanes.push(i.to_u32())
+                        }
+                    }
+                }
+
+                let lane: u32 = if incoming_lanes.len() > 0u64 {
+                    incoming_lanes[0u64]
+                } else {
+                    let free_idx: Option<u64> = .None
+                    for i in 0u64..active_lanes.len() {
+                        if active_lanes[i] is .None {
+                            free_idx = .Some(i)
+                            break
+                        }
+                    }
+                    match free_idx {
+                        .Some(fi) => {
+                            active_lanes[fi] = .Some(hash.clone())
+                            fi.to_u32()
+                        },
+                        .None => {
+                            active_lanes.push(.Some(hash.clone()))
+                            (active_lanes.len() - 1u64).to_u32()
+                        },
+                    }
+                }
+
+                let pass_lanes: Vec<u32> = []
+                for i in 0u64..active_lanes.len() {
+                    let iu = i.to_u32()
+                    if iu != lane {
+                        if active_lanes[i] is .Some(slot) {
+                            if slot != hash {
+                                pass_lanes.push(iu)
+                            }
+                        }
+                    }
+                }
+
+                for i in 0u64..active_lanes.len() {
+                    if i.to_u32() != lane {
+                        let same = match active_lanes[i] {
+                            .Some(slot) => slot == hash,
+                            .None => false,
+                        }
+                        if same {
+                            active_lanes[i] = .None
+                        }
+                    }
+                }
+
+                let parent_lanes: Vec<u32> = []
+                if parents.len() > 0u64 {
+                    active_lanes[lane.to_u64()] = .Some(parents[0u64].clone())
+                    parent_lanes.push(lane)
+                    for pi in 1u64..parents.len() {
+                        let p = parents[pi]
+                        let found: Option<u64> = .None
+                        for i in 0u64..active_lanes.len() {
+                            if active_lanes[i] is .Some(slot) {
+                                if slot == p {
+                                    found = .Some(i)
+                                    break
+                                }
+                            }
+                        }
+                        let p_lane: u32 = match found {
+                            .Some(idx) => idx.to_u32(),
+                            .None => {
+                                let free_idx: Option<u64> = .None
+                                for i in 0u64..active_lanes.len() {
+                                    if active_lanes[i] is .None {
+                                        free_idx = .Some(i)
+                                        break
+                                    }
+                                }
+                                match free_idx {
+                                    .Some(fi) => {
+                                        active_lanes[fi] = .Some(p.clone())
+                                        fi.to_u32()
+                                    },
+                                    .None => {
+                                        active_lanes.push(.Some(p.clone()))
+                                        (active_lanes.len() - 1u64).to_u32()
+                                    },
+                                }
+                            },
+                        }
+                        parent_lanes.push(p_lane)
+                    }
+                } else {
+                    active_lanes[lane.to_u64()] = .None
+                }
+
+                while active_lanes.len() > 0u64 {
+                    let last = active_lanes.len() - 1u64
+                    if active_lanes[last] is .None {
+                        let _ = try { active_lanes.pop()? } catch { std.NotFound { .. } => .None }
+                    } else {
+                        break
+                    }
+                }
+
+                rows.push(CommitRow {
+                    hash,
+                    short_hash,
+                    parents,
+                    author,
+                    relative_time,
+                    refs,
+                    is_head,
+                    subject,
+                    lane,
+                    incoming_lanes,
+                    pass_lanes,
+                    parent_lanes,
+                })
+            }
+        }
+        start = end + 1u64
+    }
+
+    rows
+}
+
+pub fn commit_files(cwd: str, hash: str) -> Vec<CommitFile> needs { std.sys.Process } fails { Fail } {
+    let trimmed = hash.trim()
+    if !all_ascii_hex(trimmed) {
+        fail Fail { message: "invalid commit hash" }
+    }
+    let prefix = repo_prefix(cwd)
+    let out = run_git(
+        cwd,
+        ["show", "--first-parent", "--pretty=", "--name-status", "--no-renames", "-z", trimmed],
+        true,
+    )?
+
+    let parts: Vec<str> = []
+    let raw = out.view_of()
+    let start: u64 = 0u64
+    let n = raw.len
+    while start < n {
+        let end = start
+        while end < n && raw[end] != 0u8 {
+            end = end + 1u64
+        }
+        if end > start {
+            parts.push(std.text.from_utf8_lossy(raw[start..end]))
+        }
+        start = end + 1u64
+    }
+
+    let files: Vec<CommitFile> = []
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        let st_str = parts[i].trim()
+        let st_byte: u8 = if st_str.len() > 0u64 { st_str.byte(0u64) } else { 77u8 }
+        let full_path = parts[i + 1u64]
+        if strip_prefix_opt(full_path, prefix) is .Some(rel) {
+            files.push(CommitFile { status: st_byte, path: rel })
+        }
+        i = i + 2u64
+    }
+    files
+}
+
+pub fn branches(cwd: str) -> Vec<BranchInfo> needs { std.sys.Process } fails { Fail } {
+    let out = run_git(
+        cwd,
+        ["for-each-ref", "--format=%(HEAD)%09%(refname:short)", "refs/heads"],
+        true,
+    )?
+    let text = std.sys.decode_utf8_lossy(out)
+    let list: Vec<BranchInfo> = []
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() >= 2u64 {
+            list.push(BranchInfo {
+                name: parts[1u64].clone(),
+                current: parts[0u64].trim() == "*",
+            })
+        }
+    }
+    list
+}
+
+pub fn switch_branch(cwd: str, name: str, create: bool) needs { std.sys.Process } fails { Fail } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail Fail { message: "branch name is empty" }
+    }
+    if create {
+        let _ = run_git(cwd, ["checkout", "-b", trimmed], false)?
+    } else {
+        let _ = run_git(cwd, ["checkout", trimmed], false)?
+    }
+}
+
+pub fn sync(cwd: str, op: SyncOp) -> str needs { std.sys.Process } fails { Fail } {
+    let out: Vec<u8> = match op {
+        .Fetch => run_git(cwd, ["fetch", "--prune"], false)?,
+        .Pull => run_git(cwd, ["pull", "--ff-only"], false)?,
+        .Push => run_git(cwd, ["push"], false)?,
+        .Publish => {
+            let remotes_bytes = run_git(cwd, ["remote"], true)?
+            let remotes_text = std.sys.decode_utf8_lossy(remotes_bytes)
+            let remote: Option<str> = .None
+            let first: Option<str> = .None
+            for line in remotes_text.lines() {
+                let r = line.trim()
+                if !r.is_empty() {
+                    if first is .None {
+                        first = .Some(r.clone())
+                    }
+                    if r == "origin" {
+                        remote = .Some(r)
+                        break
+                    }
+                }
+            }
+            let chosen = match remote {
+                .Some(r) => r,
+                .None => match first {
+                    .Some(f) => f,
+                    .None => fail Fail {
+                        message: "no git remote to publish to; add one with `git remote add origin <url>`",
+                    },
+                },
+            }
+            run_git(cwd, ["push", "-u", chosen, "HEAD"], false)?
+        },
+        .Sync => {
+            let _ = run_git(cwd, ["pull", "--ff-only"], false)?
+            run_git(cwd, ["push"], false)?
+        },
+    }
+    let text = std.sys.decode_utf8_lossy(out).trim()
+    if text.is_empty() { "done" } else { text }
+}
+
+priv fn valid_commit_hash(hash: str) -> bool {
+    let n = hash.len()
+    n >= 4u64 && n <= 64u64 && all_ascii_hex(hash)
+}
+
+priv fn validate_ref_name(cwd: str, name: str) -> str needs { std.sys.Process } fails { Fail } {
+    let n = name.trim()
+    if n.is_empty() || n.starts_with("-") {
+        fail Fail { message: "enter a valid name" }
+    }
+    try {
+        let _ = run_git(cwd, ["check-ref-format", "--allow-onelevel", n.clone()], true)?
+    } catch {
+        Fail { .. } => fail Fail { message: "'${n}' is not a valid name" },
+    }
+    n
+}
+
+pub fn commit_action(cwd: str, hash: str, action: CommitAction, name: str) -> str needs { std.sys.Process } fails { Fail } {
+    if !valid_commit_hash(hash) {
+        fail Fail { message: "not a commit id: ${hash}" }
+    }
+    let out: Vec<u8> = match action {
+        .Message => run_git(cwd, ["log", "-1", "--format=%B", hash.clone()], true)?,
+        .CreateBranch => {
+            let ref_n = validate_ref_name(cwd, name)?
+            run_git(cwd, ["switch", "-c", ref_n, hash.clone()], false)?
+        },
+        .CreateTag => {
+            let ref_n = validate_ref_name(cwd, name)?
+            run_git(cwd, ["tag", ref_n, hash.clone()], false)?
+        },
+        .CheckoutDetached => run_git(cwd, ["switch", "--detach", hash.clone()], false)?,
+        .CherryPick => run_git(cwd, ["cherry-pick", hash.clone()], false)?,
+    }
+    trim_end_str(std.sys.decode_utf8_lossy(out))
+}

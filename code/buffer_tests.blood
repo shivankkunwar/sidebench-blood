@@ -1,0 +1,218 @@
+namespace code
+
+// Reference string model for property testing Buffer.replace_range and undo/redo.
+priv fn ref_pos_to_offset(text: str, p: Pos) -> u64 {
+    let bytes: [u8] = text
+    let line: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bytes.len && line < p.line {
+        if bytes[i] == 10u8 { line += 1u32 }
+        i += 1u64
+    }
+    i + p.col.to_u64()
+}
+
+priv fn ref_replace(text: str, from: Pos, to: Pos, insert: str) -> str {
+    let a: u64 = ref_pos_to_offset(text, from)
+    let b: u64 = ref_pos_to_offset(text, to)
+    let lo: u64 = if a <= b { a } else { b }
+    let hi: u64 = if a <= b { b } else { a }
+    let out: str = std.text.with_capacity(lo + insert.len() + (text.len() - hi))
+    out.push(text[0u64..lo])
+    out.push(insert)
+    out.push(text[hi..text.len()])
+    out
+}
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    let x: u64 = state
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    state = x
+    x
+}
+
+test "Buffer basics, LF normalization, equals" {
+    let b0 = Buffer.new("")
+    assert b0.line_count() == 1u32
+    assert b0.line(0u32) == ""
+    assert b0.text() == ""
+    assert b0.equals("")
+    assert !b0.equals("\n")
+    assert b0.rev() == 0u64
+
+    let b1 = Buffer.new("a\r\nb\rc\nd\n")
+    assert b1.line_count() == 5u32
+    assert b1.line(0u32) == "a"
+    assert b1.line(1u32) == "b"
+    assert b1.line(2u32) == "c"
+    assert b1.line(3u32) == "d"
+    assert b1.line(4u32) == ""
+    assert b1.equals("a\nb\nc\nd\n")
+    assert !b1.equals("a\nb\nc\nd")
+    assert !b1.equals("a\nb\nx\nd\n")
+}
+
+test "Pos ordering and Sel helpers" {
+    let p1 = Pos { line: 0u32, col: 5u32 }
+    let p2 = Pos { line: 1u32, col: 0u32 }
+    assert p1 < p2
+    assert p1 <= p1
+    let fwd = Sel { anchor: p1, head: p2 }
+    let rev = Sel { anchor: p2, head: p1 }
+    assert fwd.lo() == p1 && fwd.hi() == p2 && !fwd.is_empty()
+    assert rev.lo() == p1 && rev.hi() == p2 && !rev.is_empty()
+    let empty = Sel { anchor: p1, head: p1 }
+    assert empty.is_empty()
+}
+
+test "Buffer clamp snaps grapheme boundaries" {
+    // "e\u0301x" = 'e' (1 byte) + combining acute (2 bytes) + 'x' (1 byte)
+    let b = Buffer.new("a\u{0065}\u{0301}x\n\u{1F468}\u{200D}\u{1F469}!")
+    assert b.clamp(Pos { line: 99u32, col: 99u32 }) == Pos { line: 1u32, col: b.line(1u32).len().to_u32() }
+    // Inside combining mark of e + U+0301 (bytes 1..4) snaps back to byte 1
+    assert b.clamp(Pos { line: 0u32, col: 2u32 }) == Pos { line: 0u32, col: 1u32 }
+    assert b.clamp(Pos { line: 0u32, col: 3u32 }) == Pos { line: 0u32, col: 1u32 }
+    assert b.clamp(Pos { line: 0u32, col: 4u32 }) == Pos { line: 0u32, col: 4u32 }
+    // Inside ZWJ emoji sequence snaps back to 0
+    assert b.clamp(Pos { line: 1u32, col: 5u32 }) == Pos { line: 1u32, col: 0u32 }
+    let excl_at: u32 = (b.line(1u32).len() - 1u64).to_u32()
+    assert b.clamp(Pos { line: 1u32, col: excl_at }) == Pos { line: 1u32, col: excl_at }
+}
+
+test "Buffer selections: sorting, merging, main, selected_text" {
+    let b = Buffer.new("foofoo\nbar\nbaz")
+    assert b.selected_text() == "foofoo\n"
+
+    // Touching non-empty selections stay separate (e.g. Ctrl+D on "foofoo")
+    b.set_sel(Sel { anchor: Pos { line: 0u32, col: 0u32 }, head: Pos { line: 0u32, col: 3u32 } })
+    b.add_sel(Sel { anchor: Pos { line: 0u32, col: 3u32 }, head: Pos { line: 0u32, col: 6u32 } })
+    assert b.sels().len == 2u64
+    assert b.main() == Sel { anchor: Pos { line: 0u32, col: 3u32 }, head: Pos { line: 0u32, col: 6u32 } }
+    assert b.selected_text() == "foo\nfoo"
+
+    // Adding an earlier selection keeps list sorted while making the newly added one main
+    b.add_sel(Sel { anchor: Pos { line: 2u32, col: 0u32 }, head: Pos { line: 2u32, col: 3u32 } })
+    assert b.sels().len == 3u64
+    assert b.main().lo().line == 2u32
+    assert b.selected_text() == "foo\nfoo\nbaz"
+
+    // Overlapping selection merges
+    b.add_sel(Sel { anchor: Pos { line: 0u32, col: 1u32 }, head: Pos { line: 0u32, col: 5u32 } })
+    assert b.sels().len == 2u64
+    assert b.sels()[0u64] == Sel { anchor: Pos { line: 0u32, col: 0u32 }, head: Pos { line: 0u32, col: 6u32 } }
+    assert b.main() == b.sels()[0u64]
+}
+
+test "Buffer replace_all, replace_range, undo, redo, change tracking" {
+    let b = Buffer.new("one\ntwo\nthree")
+    assert b.take_change() is .None
+    assert b.first_changed_line() == 3u32
+
+    let endp = b.replace_range(Pos { line: 1u32, col: 0u32 }, Pos { line: 1u32, col: 3u32 }, "TWO\n2.5")
+    assert endp == Pos { line: 2u32, col: 3u32 }
+    assert b.equals("one\nTWO\n2.5\nthree")
+    assert b.first_changed_line() == 1u32
+    assert b.take_change() == .Some((1u32, 1u32, 2u32))
+    assert b.take_change() is .None
+
+    // Composed changes before take_change
+    let _ = b.replace_range(Pos { line: 0u32, col: 0u32 }, Pos { line: 0u32, col: 3u32 }, "ONE\n1.5")
+    let _ = b.replace_range(Pos { line: 3u32, col: 0u32 }, Pos { line: 3u32, col: 3u32 }, "2.6")
+    assert b.take_change() == .Some((0u32, 3u32, 4u32))
+
+    // replace_all keeps caret clamped and is one undo step
+    b.set_sel(Sel { anchor: Pos { line: 4u32, col: 2u32 }, head: Pos { line: 4u32, col: 2u32 } })
+    b.replace_all("short")
+    assert b.equals("short")
+    assert b.main().head == Pos { line: 0u32, col: 2u32 }
+
+    assert b.undo()
+    assert b.equals("ONE\n1.5\nTWO\n2.6\nthree")
+    assert b.main().head == Pos { line: 4u32, col: 2u32 }
+    assert b.redo()
+    assert b.equals("short")
+    assert b.undo()
+    assert b.undo()
+    assert b.undo()
+    assert b.undo()
+    assert b.equals("one\ntwo\nthree")
+    assert !b.undo()
+}
+
+test "Buffer property: random edits vs plain string model and undo/redo round trip" (seed: u64) {
+    let st: u64 = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    if st == 0u64 { st = 1u64 }
+    let b = Buffer.new("alpha\nbeta\ngamma\ndelta")
+    let model: str = "alpha\nbeta\ngamma\ndelta"
+    let history: Vec<str> = [model.clone()]
+
+    let snippets: [str; 8] = ["", "x", "hello", "\n", "a\nb", "\n\n", "123\n456\n789", "foo bar"]
+    let step: u64 = 0u64
+    while step < 80u64 {
+        let lc: u32 = b.line_count()
+        let l1: u32 = (rng_next(mut st) % lc.to_u64()).to_u32()
+        let c1: u32 = (rng_next(mut st) % (b.line(l1).len() + 1u64)).to_u32()
+        let l2: u32 = (rng_next(mut st) % lc.to_u64()).to_u32()
+        let c2: u32 = (rng_next(mut st) % (b.line(l2).len() + 1u64)).to_u32()
+        let p1: Pos = Pos { line: l1, col: c1 }
+        let p2: Pos = Pos { line: l2, col: c2 }
+        let snip: str = snippets[rng_next(mut st) % 8u64]
+
+        let before_rev: u64 = b.rev()
+        let _ = b.replace_range(p1, p2, snip)
+        model = ref_replace(model, p1, p2, snip)
+        assert b.equals(model)
+        assert b.text() == model
+        if b.rev() != before_rev {
+            history.push(model.clone())
+        }
+        step += 1u64
+    }
+
+    // Undo all the way back
+    let idx: u64 = history.len() - 1u64
+    while idx > 0u64 {
+        assert b.undo()
+        idx -= 1u64
+        assert b.equals(history[idx])
+    }
+    assert !b.undo()
+
+    // Redo all the way forward
+    while idx + 1u64 < history.len() {
+        assert b.redo()
+        idx += 1u64
+        assert b.equals(history[idx])
+    }
+    assert !b.redo()
+}
+
+test "Buffer handles 100,000 lines quickly" {
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_200_000u64)
+    let i: u64 = 0u64
+    while i < 100_000u64 {
+        if i > 0u64 { sb.push_byte(10u8) }
+        sb.push_str("line ")
+        sb.push_u64(i)
+        i += 1u64
+    }
+    let big: str = sb.to_str() ?? ""
+    let b = Buffer.new(big)
+    assert b.line_count() == 100_000u32
+    assert b.line(0u32) == "line 0"
+    assert b.line(99_999u32) == "line 99999"
+    assert b.equals(big)
+
+    // 100 consecutive edits at line 0 and line 50,000 stay fast
+    let k: u32 = 0u32
+    while k < 100u32 {
+        let _ = b.replace_range(Pos { line: 0u32, col: 0u32 }, Pos { line: 0u32, col: 0u32 }, "a\n")
+        k += 1u32
+    }
+    assert b.line_count() == 100_100u32
+    let _ = b.replace_range(Pos { line: 50_000u32, col: 0u32 }, Pos { line: 50_000u32, col: 4u32 }, "LINE")
+    assert b.line(50_000u32).starts_with("LINE")
+}

@@ -1,0 +1,429 @@
+namespace code
+
+/// Literal search query matching CodeMirror's search panel (Ctrl+F).
+pub struct Query {
+    pub text: str = "",
+    pub case_sensitive: bool = false,
+    pub whole_word: bool = false,
+}
+
+/// One search match on a single line (half-open byte range).
+@derive(Copy, Eq)
+pub struct Hit {
+    pub line: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+priv fn check_whole_word(line: str, start: u64, end: u64) -> bool {
+    if start > 0u64 {
+        let prev: u64 = std.text.prev_grapheme(line, start)
+        if is_word_char(std.text.decode_char(line, prev).c) {
+            return false
+        }
+    }
+    if end < line.len() {
+        if is_word_char(std.text.decode_char(line, end).c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_at(line: str, at: u64, needle: str, case_sensitive: bool) -> Option<u64> {
+    let nlen: u64 = needle.len()
+    if at + nlen > line.len() { return .None }
+    if case_sensitive {
+        if std.text.matches_at(line, at, needle) {
+            return .Some(at + nlen)
+        }
+        return .None
+    }
+    if std.text.is_ascii(needle) {
+        let end: u64 = at + nlen
+        if !line.is_char_boundary(end) { return .None }
+        if std.text.eq_ignore_ascii_case(line[at..end], needle) {
+            return .Some(end)
+        }
+        return .None
+    }
+    // Unicode case-folding comparison scalar-by-scalar.
+    let li: u64 = at
+    let ni: u64 = 0u64
+    let llen: u64 = line.len()
+    while ni < nlen {
+        if li >= llen { return .None }
+        let dl: std.text.Decoded = std.text.decode_char(line, li)
+        let dn: std.text.Decoded = std.text.decode_char(needle, ni)
+        if std.text.fold_char(dl.c) != std.text.fold_char(dn.c) {
+            return .None
+        }
+        li += dl.len
+        ni += dn.len
+    }
+    .Some(li)
+}
+
+/// Find the first match on `line` starting at or after `from`.
+priv fn find_on_line(line: str, from: u64, q: Query) -> Option<(u64, u64)> {
+    let nlen: u64 = q.text.len()
+    let llen: u64 = line.len()
+    if nlen == 0u64 || from > llen { return .None }
+
+    if q.case_sensitive {
+        let cur: u64 = from
+        while cur + nlen <= llen {
+            let found: Option<u64> = try { .Some(std.text.find_from(line, q.text, cur)?) } catch { std.NotFound { .. } => .None }
+            let .Some(at) = found else { return .None }
+            let end: u64 = at + nlen
+            if !q.whole_word || check_whole_word(line, at, end) {
+                return .Some((at, end))
+            }
+            cur = std.text.next_grapheme(line, at)
+        }
+        return .None
+    }
+
+    // Fast path for ASCII case-insensitive search: scan first byte case-insensitively.
+    if std.text.is_ascii(q.text) {
+        let f_lo: u8 = std.text.ascii_lower(q.text.byte(0u64))
+        let f_hi: u8 = std.text.ascii_upper(f_lo)
+        let bytes: [u8] = line
+        let cur: u64 = from
+        while cur + nlen <= llen {
+            let b: u8 = bytes[cur]
+            if b == f_lo || b == f_hi {
+                let end: u64 = cur + nlen
+                if line.is_char_boundary(end)
+                    && std.text.eq_ignore_ascii_case(line[cur..end], q.text)
+                    && (!q.whole_word || check_whole_word(line, cur, end))
+                {
+                    return .Some((cur, end))
+                }
+            }
+            cur += 1u64
+        }
+        return .None
+    }
+
+    // General Unicode case-insensitive search.
+    let cur: u64 = from
+    while cur < llen {
+        if match_at(line, cur, q.text, false) is .Some(end) {
+            if !q.whole_word || check_whole_word(line, cur, end) {
+                return .Some((cur, end))
+            }
+        }
+        cur = std.text.next_grapheme(line, cur)
+    }
+    .None
+}
+
+/// Collect all non-overlapping matches on a single line.
+priv fn collect_line_hits(line: str, line_ix: u32, q: Query, mut out: Vec<Hit>) {
+    let cur: u64 = 0u64
+    let llen: u64 = line.len()
+    while cur <= llen {
+        let .Some((s, e)) = find_on_line(line, cur, q) else { break }
+        out.push(Hit { line: line_ix, start: s.to_u32(), end: e.to_u32() })
+        cur = if e > s { e } else { cur + 1u64 }
+    }
+}
+
+priv fn match_multiline_at(b: Buffer, line: u32, parts: [str], q: Query) -> Option<(Pos, Pos)> {
+    let pcount: u32 = parts.len.to_u32()
+    if line + pcount > b.line_count() { return .None }
+    let first_p: view str = parts[0u64]
+    let last_p: view str = parts[parts.len - 1u64]
+    let ln0: view str = b.line(line)
+    if ln0.len() < first_p.len() { return .None }
+
+    // Match first part at the end of `line`.
+    let start_col: u64 = ln0.len() - first_p.len()
+    if !ln0.is_char_boundary(start_col) { return .None }
+    let first_end: Option<u64> = match_at(ln0, start_col, first_p, q.case_sensitive)
+    let .Some(fe) = first_end else { return .None }
+    if fe != ln0.len() { return .None }
+
+    // Middle lines must match completely.
+    let pi: u32 = 1u32
+    while pi + 1u32 < pcount {
+        let mid: view str = b.line(line + pi)
+        let want: view str = parts[pi.to_u64()]
+        let eq: bool = if q.case_sensitive { mid == want } else { std.text.eq_fold(mid, want) }
+        if !eq { return .None }
+        pi += 1u32
+    }
+
+    // Last part must match at the start of `line + pcount - 1`.
+    let last_ln: view str = b.line(line + pcount - 1u32)
+    let .Some(end_col) = match_at(last_ln, 0u64, last_p, q.case_sensitive) else { return .None }
+
+    if q.whole_word {
+        if start_col > 0u64 && is_word_char(std.text.decode_char(ln0, std.text.prev_grapheme(ln0, start_col)).c) {
+            return .None
+        }
+        if end_col < last_ln.len() && is_word_char(std.text.decode_char(last_ln, end_col).c) {
+            return .None
+        }
+    }
+    .Some((Pos { line, col: start_col.to_u32() }, Pos { line: line + pcount - 1u32, col: end_col.to_u32() }))
+}
+
+pub fn find_in_lines(b: Buffer, q: Query, first: u32, last: u32, mut out: Vec<Hit>) {
+    out.clear()
+    if q.text.is_empty() { return }
+    let lc: u32 = b.line_count()
+    if first >= lc { return }
+    let last_c: u32 = if last < lc { last } else { lc - 1u32 }
+    if first > last_c { return }
+
+    if !q.text.contains("\n") && !q.text.contains("\r") {
+        let li: u32 = first
+        while li <= last_c {
+            collect_line_hits(b.line(li), li, q, mut out)
+            li += 1u32
+        }
+        return
+    }
+
+    // Multi-line query: emit the intersecting byte range on each visible line.
+    let parts: Vec<str> = split_lf_lines(q.text)
+    let pcount: u32 = parts.len().to_u32()
+    if pcount > lc { return }
+    let scan_from: u32 = if first >= pcount - 1u32 { first - (pcount - 1u32) } else { 0u32 }
+    let scan_to: u32 = if last_c <= lc - pcount { last_c } else { lc - pcount }
+    let li: u32 = scan_from
+    while li <= scan_to {
+        if match_multiline_at(b, li, parts.view_of(), q) is .Some((lo, hi)) {
+            let l: u32 = if lo.line > first { lo.line } else { first }
+            let l_end: u32 = if hi.line < last_c { hi.line } else { last_c }
+            while l <= l_end {
+                let s: u32 = if l == lo.line { lo.col } else { 0u32 }
+                let e: u32 = if l == hi.line { hi.col } else { b.line(l).len().to_u32() }
+                if e > s {
+                    out.push(Hit { line: l, start: s, end: e })
+                }
+                l += 1u32
+            }
+        }
+        li += 1u32
+    }
+}
+
+/// Find the next match starting at/after `from` (forward) or ending at/before `from` (backwards).
+priv fn find_match_pos(b: Buffer, q: Query, from: Pos, backwards: bool, wrap: bool) -> Option<(Pos, Pos)> {
+    if q.text.is_empty() { return .None }
+    let lc: u32 = b.line_count()
+
+    if !q.text.contains("\n") && !q.text.contains("\r") {
+        if !backwards {
+            let pass: u8 = 0u8
+            let li: u32 = from.line
+            while pass < 2u8 {
+                let limit: u32 = if pass == 0u8 { lc } else { from.line + 1u32 }
+                while li < limit {
+                    let start_col: u64 = if pass == 0u8 && li == from.line { from.col.to_u64() } else { 0u64 }
+                    if find_on_line(b.line(li), start_col, q) is .Some((s, e)) {
+                        if pass == 1u8 && li == from.line && s >= from.col.to_u64() {
+                            return .None
+                        }
+                        return .Some((Pos { line: li, col: s.to_u32() }, Pos { line: li, col: e.to_u32() }))
+                    }
+                    li += 1u32
+                }
+                if !wrap { return .None }
+                li = 0u32
+                pass += 1u8
+            }
+            return .None
+        }
+
+        // Backwards single-line search: collect hits on each line and take the last valid one.
+        let hits: Vec<Hit> = []
+        let pass: u8 = 0u8
+        let li: u32 = from.line
+        while pass < 2u8 {
+            let done_pass: bool = false
+            while !done_pass {
+                hits.clear()
+                collect_line_hits(b.line(li), li, q, mut hits)
+                let hi: u64 = hits.len()
+                while hi > 0u64 {
+                    hi -= 1u64
+                    let h: Hit = hits[hi]
+                    let ok: bool = if pass == 0u8 && li == from.line {
+                        h.end <= from.col
+                    } else if pass == 1u8 && li == from.line {
+                        h.end > from.col
+                    } else {
+                        true
+                    }
+                    if ok {
+                        return .Some((Pos { line: li, col: h.start }, Pos { line: li, col: h.end }))
+                    }
+                }
+                if pass == 0u8 {
+                    if li == 0u32 { done_pass = true } else { li -= 1u32 }
+                } else {
+                    if li <= from.line { done_pass = true } else { li -= 1u32 }
+                }
+            }
+            if !wrap { return .None }
+            li = lc - 1u32
+            pass += 1u8
+        }
+        return .None
+    }
+
+    // Multi-line search
+    let parts: Vec<str> = split_lf_lines(q.text)
+    let pcount: u32 = parts.len().to_u32()
+    if pcount > lc { return .None }
+    let max_start: u32 = lc - pcount
+
+    if !backwards {
+        let pass: u8 = 0u8
+        let li: u32 = if from.line <= max_start { from.line } else { max_start + 1u32 }
+        while pass < 2u8 {
+            let limit: u32 = if pass == 0u8 { max_start + 1u32 } else {
+                let c: u32 = from.line + 1u32
+                if c < max_start + 1u32 { c } else { max_start + 1u32 }
+            }
+            while li < limit {
+                if match_multiline_at(b, li, parts.view_of(), q) is .Some((lo, hi)) {
+                    let ok: bool = if pass == 0u8 { lo >= from } else { lo < from }
+                    if ok { return .Some((lo, hi)) }
+                }
+                li += 1u32
+            }
+            if !wrap { return .None }
+            li = 0u32
+            pass += 1u8
+        }
+        return .None
+    }
+
+    // Multi-line backwards
+    let pass: u8 = 0u8
+    let li: u32 = if from.line <= max_start { from.line } else { max_start }
+    while pass < 2u8 {
+        let done_pass: bool = false
+        while !done_pass {
+            if match_multiline_at(b, li, parts.view_of(), q) is .Some((lo, hi)) {
+                let ok: bool = if pass == 0u8 { hi <= from } else { hi > from }
+                if ok { return .Some((lo, hi)) }
+            }
+            if li == 0u32 { done_pass = true } else { li -= 1u32 }
+        }
+        if !wrap { return .None }
+        li = max_start
+        pass += 1u8
+    }
+    .None
+}
+
+pub fn find_next(mut b: Buffer, q: Query, backwards: bool) -> bool {
+    let m: Sel = b.main()
+    let from: Pos = if backwards { m.lo() } else { m.hi() }
+    match find_match_pos(b, q, from, backwards, true) {
+        .Some((lo, hi)) => {
+            b.set_sel(Sel { anchor: lo, head: hi })
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn selection_matches_query(b: Buffer, s: Sel, q: Query) -> bool {
+    if s.is_empty() || q.text.is_empty() { return false }
+    let lo: Pos = s.lo()
+    let hi: Pos = s.hi()
+    if !q.text.contains("\n") && !q.text.contains("\r") {
+        if lo.line != hi.line { return false }
+        let ln: view str = b.line(lo.line)
+        let .Some(end) = match_at(ln, lo.col.to_u64(), q.text, q.case_sensitive) else { return false }
+        if end != hi.col.to_u64() { return false }
+        return !q.whole_word || check_whole_word(ln, lo.col.to_u64(), end)
+    }
+    let parts: Vec<str> = split_lf_lines(q.text)
+    if match_multiline_at(b, lo.line, parts.view_of(), q) is .Some((mlo, mhi)) {
+        return mlo == lo && mhi == hi
+    }
+    false
+}
+
+pub fn replace_next(mut b: Buffer, q: Query, with: str) -> bool {
+    if q.text.is_empty() { return false }
+    let m: Sel = b.main()
+    let target: (Pos, Pos) = if selection_matches_query(b, m, q) {
+        (m.lo(), m.hi())
+    } else {
+        let .Some(found) = find_match_pos(b, q, m.hi(), false, true) else { return false }
+        found
+    }
+
+    let end_p: Pos = b.replace_range(target.0, target.1, with)
+    // Advance selection to the next match after the replacement if one exists outside it.
+    match find_match_pos(b, q, end_p, false, true) {
+        .Some((nlo, nhi)) if nlo >= end_p || nhi <= target.0 => {
+            b.set_sel(Sel { anchor: nlo, head: nhi })
+        },
+        _ => {
+            b.set_sel(Sel { anchor: end_p, head: end_p })
+        },
+    }
+    true
+}
+
+pub fn replace_every(mut b: Buffer, q: Query, with: str) -> u32 {
+    if q.text.is_empty() { return 0u32 }
+    let matches: Vec<(Pos, Pos)> = []
+    let lc: u32 = b.line_count()
+
+    if !q.text.contains("\n") && !q.text.contains("\r") {
+        let hits: Vec<Hit> = []
+        let li: u32 = 0u32
+        while li < lc {
+            hits.clear()
+            collect_line_hits(b.line(li), li, q, mut hits)
+            for h in hits {
+                matches.push((Pos { line: li, col: h.start }, Pos { line: li, col: h.end }))
+            }
+            li += 1u32
+        }
+    } else {
+        let cur: Pos = Pos { line: 0u32, col: 0u32 }
+        while find_match_pos(b, q, cur, false, false) is .Some((lo, hi)) {
+            matches.push((lo, hi))
+            cur = hi
+        }
+    }
+
+    if matches.is_empty() { return 0u32 }
+    let count: u32 = matches.len().to_u32()
+
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let edits: Vec<RawEdit> = []
+    let last_end: Pos = Pos { line: 0u32, col: 0u32 }
+
+    // Apply in reverse document order so earlier coordinates remain valid.
+    let i: u64 = matches.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (lo, hi) = matches[i]
+        let ep: Pos = buf_exec_edit(mut b, lo, hi, with, mut edits)
+        if i == 0u64 { last_end = ep }
+    }
+
+    if !edits.is_empty() {
+        b.sels.clear()
+        b.sels.push(Sel { anchor: last_end, head: last_end })
+        b.main_idx = 0u64
+        buf_normalize_sels(mut b)
+        buf_clear_goal(mut b)
+        buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+    }
+    count
+}

@@ -1,0 +1,166 @@
+namespace core
+
+@derive(Eq, Show)
+pub enum Job {
+    Status,
+    ListFiles,
+    Search { query: str, limit: u64 },
+    Log { limit: u64 },
+    CommitFiles { hash: str },
+    Branches,
+    Blob { rev_spec: str },
+    Open { rel: str },
+    Save { rel: str, text: str, expected_hash: Option<str>, crlf: bool, has_bom: bool, format: bool },
+    Create { rel: str, is_dir: bool },
+    SetIndex { rel: str, content: str },
+    Stage { rel: str },
+    Unstage { paths: Vec<str> },
+    Discard { files: Vec<(str, bool)> },
+    Commit { message: str, stage_all_if_none: bool },
+    SwitchBranch { name: str, create: bool },
+    Sync { op: SyncOp },
+    CommitAct { hash: str, action: CommitAction, name: str },
+    DiffPair { left: Option<str>, right: Option<str>, rel: str },
+    Discover { home: str },
+    Toplevel { cwd: str },
+    Ports { ports: Vec<u16> },
+}
+
+@derive(Eq, Show)
+pub enum Done {
+    Status(RepoStatus),
+    Files(Vec<str>),
+    Hits { query: str, hits: Vec<SearchHit> },
+    Log(Vec<CommitRow>),
+    CommitFiles { hash: str, files: Vec<CommitFile> },
+    Branches(Vec<BranchInfo>),
+    Blob(Option<str>),
+    Opened(Doc),
+    Saved(SaveOutcome),
+    Did(str),
+    Pair { left: Option<str>, right: Option<str>, doc: Option<Doc> },
+    Repos(Vec<str>),
+    Toplevel(str),
+    OpenPorts(Vec<u16>),
+    Failed(str),
+}
+
+priv fn try_connect_localhost(addr: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 60_000_000i64 }
+    try {
+        let fd = std.sys.Net.connect(addr, .Some(timeout))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn port_open(port: u16) -> bool needs { std.sys.Net } {
+    if try_connect_localhost(std.sys.SocketAddr.localhost(port)) {
+        return true
+    }
+    try_connect_localhost(std.sys.SocketAddr.localhost_v6(port))
+}
+
+priv fn run_job_inner(cwd: str, move job: Job) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Net } fails { Fail } {
+    match move job {
+        .Status => .Status(status(cwd)?),
+        .ListFiles => .Files(list_files(cwd)?),
+        .Search { query, limit } => {
+            let hits = search(cwd, query, limit)?
+            .Hits { query, hits }
+        },
+        .Log { limit } => .Log(log_graph(cwd, limit)?),
+        .CommitFiles { hash } => {
+            let files = commit_files(cwd, hash)?
+            .CommitFiles { hash, files }
+        },
+        .Branches => .Branches(branches(cwd)?),
+        .Blob { rev_spec } => .Blob(read_blob(cwd, rev_spec)?),
+        .Open { rel } => .Opened(open_doc(cwd, rel)?),
+        .Save { rel, text, expected_hash, crlf, has_bom, format } => {
+            .Saved(save_doc(cwd, rel, text, expected_hash, crlf, has_bom, format)?)
+        },
+        .Create { rel, is_dir } => {
+            create_entry(cwd, rel, is_dir)?
+            .Did("")
+        },
+        .SetIndex { rel, content } => {
+            set_index(cwd, rel, content)?
+            .Did("")
+        },
+        .Stage { rel } => {
+            stage(cwd, rel)?
+            .Did("")
+        },
+        .Unstage { paths } => {
+            if paths.is_empty() {
+                unstage(cwd, "")?
+            } else {
+                for p in paths {
+                    unstage(cwd, p)?
+                }
+            }
+            .Did("")
+        },
+        .Discard { files } => {
+            for f in files {
+                discard(cwd, f.0, f.1)?
+            }
+            .Did("")
+        },
+        .Commit { message, stage_all_if_none } => {
+            .Did(commit(cwd, message, stage_all_if_none)?)
+        },
+        .SwitchBranch { name, create } => {
+            switch_branch(cwd, name, create)?
+            .Did("")
+        },
+        .Sync { op } => .Did(sync(cwd, op)?),
+        .CommitAct { hash, action, name } => .Did(commit_action(cwd, hash, action, name)?),
+        .DiffPair { left, right, rel } => {
+            let left_text: Option<str> = match left {
+                .Some(spec) => read_blob(cwd, spec)?,
+                .None => .None,
+            }
+            match right {
+                .Some(spec) => {
+                    let right_text = read_blob(cwd, spec)?
+                    .Pair { left: left_text, right: right_text, doc: .None }
+                },
+                .None => {
+                    let full = resolve_inside(cwd, rel)?
+                    let exists = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+                    if !exists {
+                        .Pair { left: left_text, right: .None, doc: .None }
+                    } else {
+                        let d = open_doc(cwd, rel)?
+                        let right_text: Option<str> = .Some(d.text.clone())
+                        .Pair { left: left_text, right: right_text, doc: .Some(d) }
+                    }
+                },
+            }
+        },
+        .Discover { home } => .Repos(discover_repos(home)),
+        .Toplevel { cwd: target } => .Toplevel(toplevel_or_self(target)),
+        .Ports { ports } => {
+            let open: Vec<u16> = []
+            for port in ports {
+                if port_open(port) {
+                    open.push(port)
+                }
+            }
+            .OpenPorts(open)
+        },
+    }
+}
+
+/// Runs any slow core job without failing; errors return `Done.Failed(message)`.
+pub fn run_job(cwd: str, move job: Job) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+    try {
+        run_job_inner(cwd, move job)?
+    } catch {
+        Fail { message } => .Failed(message),
+    }
+}

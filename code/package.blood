@@ -1,0 +1,13 @@
+/// Sidebench code: text buffer, syntax colours and diff model for the editor. Pure logic, no UI.
+Package {
+    name: "code"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "syntax", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["code/*_tests.blood"] }
+        Batch { name: "code", include: ["code/*.blood"], exclude: ["code/*_tests.blood"] }
+    ]
+}

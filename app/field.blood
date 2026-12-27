@@ -1,0 +1,126 @@
+/// One text box. It reuses the code editor's buffer, so selection, undo and word moves are the same everywhere.
+namespace sidebench
+
+@derive(Copy, Eq, Show) pub enum FieldId { Pin, Search, Quick, Prompt, Commit, Filter, Branch, Find, Replace, NewEntry }
+pub const FIELDS: u64 = 10
+pub fn FieldId.ix(id: FieldId) -> u64 {
+    match id { .Pin => 0u64, .Search => 1u64, .Quick => 2u64, .Prompt => 3u64, .Commit => 4u64, .Filter => 5u64, .Branch => 6u64, .Find => 7u64, .Replace => 8u64, .NewEntry => 9u64 }
+}
+
+pub struct Field { buf: code.Buffer, hint: str }
+pub fn Field.new(hint: str = "") -> Field { Field { buf: code.Buffer.new(""), hint: hint.clone() } }
+pub fn Field.text(f: Field) -> str { f.buf.text() }
+/// Replace the text and select all of it.
+pub fn Field.put(mut f: Field, s: str) { f.buf = code.Buffer.new(s); code.select_all(mut f.buf) }
+
+/// What a field looks like.
+@derive(Copy) pub struct FieldLook { ink: Ink, bg: u32 = 0x1A1A1A, edge: u32 = 0x3C3C3C, focus: u32 = 0x0078D4, hint: u32 = 0x989898, radius: f32 = 2.0, pad: f32 = 6.0, line: f32 = 18.0, multi: bool = false }
+
+/// A piece of one text line that fits the box: line number and byte range.
+@derive(Copy, Eq, Show) pub struct Seg { line: u32, a: u64, b: u64 }
+
+/// Break `s` into pieces no wider than `w`, at spaces when there are any.
+pub fn wrap_line(g: Gauge, s: str, line: u32, w: f32, i: Ink, mut out: Vec<Seg>) {
+    let from = 0u64
+    let used: f32 = 0.0
+    let space = 0u64
+    let at = 0u64
+    while at < s.len() {
+        let next = at + 1u64
+        while next < s.len() && (s.byte(next) & 0xC0u8) == 0x80u8 { next += 1u64 }
+        let cw = g.width(s[at..next], i.size, i.face)
+        if used + cw > w && at > from {
+            let cut = if space > from { space } else { at }
+            out.push(Seg { line, a: from, b: cut })
+            from = cut
+            used = g.width(s[from..at], i.size, i.face)
+        }
+        used += cw
+        if s.byte(at) == 32u8 { space = next }
+        at = next
+    }
+    out.push(Seg { line, a: from, b: s.len() })
+}
+
+pub fn Field.segs(d: Field, g: Gauge, w: f32, look: FieldLook) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    if !look.multi {
+        out.push(Seg { line: 0u32, a: 0u64, b: d.buf.line(0u32).len() })
+        return out
+    }
+    for n in 0u32..d.buf.line_count() { wrap_line(g, d.buf.line(n), n, w - 2.0 * look.pad, look.ink, mut out) }
+    out
+}
+
+/// How far a one-line box is scrolled so the caret stays visible.
+fn slide(d: Field, g: Gauge, w: f32, look: FieldLook) -> f32 {
+    if look.multi { return 0.0 }
+    let head = d.buf.main().head
+    let caret = g.width(d.buf.line(0u32)[0u64..head.col.to_u64()], look.ink.size, look.ink.face)
+    std.f32.max(0.0, caret - (w - 2.0 * look.pad - 2.0))
+}
+
+/// Draw the box. `on` = it has the keyboard; `blink` = the caret is in its visible half.
+pub fn Frame.field(mut f: Frame, r: ui.Rect, d: Field, id: FieldId, on: bool, blink: bool, look: FieldLook) {
+    let _ = f.spot(r, .Field(id), if d.hint.is_empty() { "text field" } else { d.hint }, .Text)
+    f.boxed(r, look.radius, rgb(look.bg), rgb(if on { look.focus } else { look.edge }))
+    f.clip(ui.Rect.new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0))
+    let empty = d.buf.line_count() == 1u32 && d.buf.line(0u32).is_empty()
+    let top = if look.multi { r.y + (r.h - std.f32.min(r.h, f.g.lines_h(d, r.w, look))) / 2.0 } else { r.y + (r.h - look.line) / 2.0 }
+    let x = r.x + look.pad - slide(d, f.g, r.w, look)
+    if empty { let _ = f.text(r.x + look.pad, top, r.w - 2.0 * look.pad, look.line, d.hint, Ink { color: rgb(look.hint), ..look.ink }) }
+    let segs = d.segs(f.g, r.w, look)
+    let sel = d.buf.main()
+    let lo = sel.lo()
+    let hi = sel.hi()
+    for i in 0u64..segs.len() {
+        let s = segs[i]
+        let y = top + i.to_f32() * look.line
+        let t = d.buf.line(s.line)
+        if on && !sel.is_empty() && s.line >= lo.line && s.line <= hi.line {
+            let a = std.num.max(s.a, if s.line == lo.line { lo.col.to_u64() } else { 0u64 })
+            let b = std.num.min(s.b, if s.line == hi.line { hi.col.to_u64() } else { s.b })
+            if b > a {
+                let x0 = x + f.g.width(t[s.a..a], look.ink.size, look.ink.face)
+                f.fill(x0, y, f.g.width(t[a..b], look.ink.size, look.ink.face), look.line, rgb(0x264F78))
+            }
+        }
+        let _ = f.text(x, y, 100000.0, look.line, t[s.a..s.b], look.ink)
+        let h = sel.head
+        let last = i + 1u64 == segs.len() || segs[i + 1u64].line != s.line
+        if on && h.line == s.line && h.col.to_u64() >= s.a && (h.col.to_u64() < s.b || (last && h.col.to_u64() == s.b)) {
+            let cx = x + f.g.width(t[s.a..h.col.to_u64()], look.ink.size, look.ink.face)
+            f.caret = .Some(ui.Rect.new(cx, y, 1.0, look.line))
+            if blink { f.lift(); f.fill(cx, y + 1.0, 1.0, look.line - 2.0, rgb(0xFFFFFF)) }
+        }
+    }
+    f.unclip()
+}
+
+pub fn Gauge.lines_h(g: Gauge, d: Field, w: f32, look: FieldLook) -> f32 { d.segs(g, w, look).len().to_f32() * look.line }
+
+/// The text position under a point of a box drawn with `field`.
+pub fn Field.pos_at(d: Field, g: Gauge, r: ui.Rect, look: FieldLook, px: f32, py: f32) -> code.Pos {
+    let segs = d.segs(g, r.w, look)
+    let top = if look.multi { r.y + (r.h - std.f32.min(r.h, g.lines_h(d, r.w, look))) / 2.0 } else { r.y + (r.h - look.line) / 2.0 }
+    let row = std.f32.floor(std.f32.max(0.0, py - top) / look.line).to_u64()
+    let s = segs[std.num.min(row, segs.len() - 1u64)]
+    let t = d.buf.line(s.line)
+    let col = s.a + col_at(g, t[s.a..s.b], px - r.x - look.pad + slide(d, g, r.w, look), look.ink)
+    code.Pos { line: s.line, col: col.to_u32() }
+}
+
+/// Byte offset of the character boundary nearest to `x`.
+pub fn col_at(g: Gauge, s: str, x: f32, i: Ink) -> u64 {
+    let used: f32 = 0.0
+    let at = 0u64
+    while at < s.len() {
+        let next = at + 1u64
+        while next < s.len() && (s.byte(next) & 0xC0u8) == 0x80u8 { next += 1u64 }
+        let cw = g.width(s[at..next], i.size, i.face)
+        if x < used + cw / 2.0 { return at }
+        used += cw
+        at = next
+    }
+    at
+}

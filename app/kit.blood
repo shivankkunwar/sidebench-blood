@@ -1,0 +1,346 @@
+/// The drawing kit. A frame is a flat display list: views push rectangles, text and clickable
+/// spots at window positions, and `show` hands the list to the GPU scene in one pass.
+/// Views are plain functions, so tests can build a frame without a window and look inside it.
+namespace sidebench
+
+@derive(Copy, Eq, Show) pub enum Face { Ui, Semi, Mono, Icon }
+
+/// Text widths per point of font size. ASCII comes from a table, so layout never calls the host.
+pub struct Gauge {
+    ui: Vec<f32>
+    semi: Vec<f32>
+    mono: f32
+    mono_face: u8
+    icon_face: u8
+}
+
+/// Fixed widths for tests.
+pub fn Gauge.fixed() -> Gauge {
+    let g = Gauge { ui: Vec.new<f32>(), semi: Vec.new<f32>(), mono: 0.6, mono_face: ui.FACE_MONO, icon_face: ui.FACE_REGULAR }
+    for _ in 0..95 { g.ui.push(0.52); g.semi.push(0.55) }
+    g
+}
+
+pub fn Gauge.measured(sh: ui.Window, mono_face: u8, icon_face: u8) -> Gauge needs { ui.WindowHost } {
+    let g = Gauge { ui: Vec.new<f32>(), semi: Vec.new<f32>(), mono: 0.6, mono_face, icon_face }
+    for c in 32u32..127u32 {
+        // Ten copies, so rounding to whole pixels hardly shows.
+        let s = std.text.from_scalar(c).repeat(10u64)
+        g.ui.push(sh.measure_text(s, 12.0, ui.FACE_REGULAR, "") / 120.0)
+        g.semi.push(sh.measure_text(s, 12.0, ui.FACE_SEMIBOLD, "") / 120.0)
+    }
+    let m = sh.measure_text("MMMMMMMMMM", 12.0, mono_face, "") / 120.0
+    if m > 0.3 { g.mono = m }
+    g
+}
+
+pub fn Gauge.width(g: Gauge, s: str, size: f32, face: Face) -> f32 {
+    if face == .Icon { return size }
+    let w: f32 = 0.0
+    if face == .Mono { return s.str_width().to_f32() * g.mono * size }
+    let table = if face == .Semi { g.semi.view_of() } else { g.ui.view_of() }
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            if b >= 32u8 && b < 127u8 { w += table[(b - 32u8).to_u64()] }
+        } else if b >= 0xC0u8 {
+            w += if b >= 0xE3u8 { 1.0 } else { 0.56 }
+        }
+        i += 1u64
+    }
+    w * size
+}
+
+/// How a piece of text looks.
+@derive(Copy) pub struct Ink {
+    color: ui.Color
+    size: f32 = 12.0
+    face: Face = .Ui
+    align: ui.TextAlign = .Left
+    italic: bool = false
+}
+pub fn ink(hex: u32, size: f32 = 12.0, face: Face = .Ui) -> Ink { Ink { color: rgb(hex), size, face } }
+pub fn Ink.centered(i: Ink) -> Ink { Ink { align: .Center, ..i } }
+pub fn Ink.right(i: Ink) -> Ink { Ink { align: .Right, ..i } }
+
+/// A run of marks under one clip rectangle. Text draws above rectangles inside a layer.
+@derive(Copy) pub struct Layer { clip: ui.Rect, r0: u64, r1: u64, m0: u64, m1: u64, c0: u64, c1: u64, pane: u32 = 0u32 }
+/// A line or cubic curve. Curves draw above the text of their layer.
+@derive(Copy) pub struct Curve { p: [f32; 8], w: f32, color: ui.Color }
+@derive(Copy) pub struct Mark { at: ui.Rect, ink: Ink, off: u64, len: u64 }
+/// A place that reacts to the pointer. Later spots lie above earlier ones.
+@derive(Copy) pub struct Spot { r: ui.Rect, box: ui.Rect, act: Act, cursor: ui.PointerCursor, off: u64, len: u64 }
+/// A place that takes the wheel. `max` is how far it can scroll.
+@derive(Copy) pub struct Wheel { r: ui.Rect, id: ScrollId, max: f32, page: f32 }
+
+pub struct Frame {
+    w: f32
+    h: f32
+    g: Gauge
+    layers: Vec<Layer>
+    rects: Vec<ui.PaintRect>
+    marks: Vec<Mark>
+    curves: Vec<Curve>
+    buf: str
+    spots: Vec<Spot>
+    wheels: Vec<Wheel>
+    clips: Vec<ui.Rect>
+    /// Pointer position, or far away when something modal covers what is being drawn.
+    px: f32
+    py: f32
+    pressed: Act
+    fresh: bool
+    /// Where the text caret is, for input method windows.
+    caret: Option<ui.Rect>
+}
+
+pub const FAR: f32 = -100000.0
+
+pub fn Frame.new(move g: Gauge) -> Frame {
+    Frame {
+        w: 0.0, h: 0.0, g, layers: Vec.new<Layer>(), rects: Vec.new<ui.PaintRect>(), marks: Vec.new<Mark>(), curves: Vec.new<Curve>(), buf: "",
+        spots: Vec.new<Spot>(), wheels: Vec.new<Wheel>(), clips: Vec.new<ui.Rect>(), px: FAR, py: FAR, pressed: .None, fresh: true,
+        caret: .None,
+    }
+}
+
+/// Empty the frame for a new pass; keeps its memory.
+pub fn Frame.reset(mut f: Frame, w: f32, h: f32, px: f32, py: f32, pressed: Act) {
+    f.w = w; f.h = h; f.px = px; f.py = py; f.pressed = pressed
+    f.layers.clear(); f.rects.clear(); f.marks.clear(); f.curves.clear(); f.buf.clear(); f.spots.clear(); f.wheels.clear(); f.clips.clear()
+    f.clips.push(ui.Rect.new(0.0, 0.0, w, h))
+    f.fresh = true
+    f.caret = .None
+}
+
+pub fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+pub fn overlap(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x = std.f32.max(a.x, b.x)
+    let y = std.f32.max(a.y, b.y)
+    ui.Rect.new(x, y, std.f32.max(0.0, std.f32.min(a.x + a.w, b.x + b.w) - x), std.f32.max(0.0, std.f32.min(a.y + a.h, b.y + b.h) - y))
+}
+
+pub fn Frame.clip_now(f: Frame) -> ui.Rect { f.clips[f.clips.len() - 1u64] }
+
+fn Frame.open_layer(mut f: Frame) {
+    if !f.fresh { return }
+    f.fresh = false
+    let r = f.rects.len()
+    let m = f.marks.len()
+    let c = f.curves.len()
+    f.layers.push(Layer { clip: f.clip_now(), r0: r, r1: r, m0: m, m1: m, c0: c, c1: c })
+}
+
+/// Give a rectangle to terminal `id`: the terminal draws itself there.
+pub fn Frame.pane(mut f: Frame, r: ui.Rect, id: u32) {
+    let k = Layer { clip: r, r0: 0u64, r1: 0u64, m0: 0u64, m1: 0u64, c0: 0u64, c1: 0u64, pane: id }
+    f.layers.push(k)
+    f.fresh = true
+}
+
+/// Everything after this draws above everything before it, text included.
+pub fn Frame.lift(mut f: Frame) { f.fresh = true }
+
+pub fn Frame.clip(mut f: Frame, r: ui.Rect) { let c = overlap(f.clip_now(), r); f.clips.push(c); f.fresh = true }
+pub fn Frame.unclip(mut f: Frame) { let _ = f.clips.try_pop(); f.fresh = true }
+
+fn Frame.push_rect(mut f: Frame, r: ui.PaintRect) {
+    if r.at.w <= 0.0 || r.at.h <= 0.0 { return }
+    let c = f.clip_now()
+    if r.at.x >= c.x + c.w || r.at.y >= c.y + c.h || r.at.x + r.at.w <= c.x || r.at.y + r.at.h <= c.y { return }
+    f.open_layer()
+    f.rects.push(r)
+    let l = f.layers.len() - 1u64
+    f.layers[l].r1 = f.rects.len()
+}
+
+pub fn Frame.fill(mut f: Frame, x: f32, y: f32, w: f32, h: f32, c: ui.Color) { f.push_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: c }) }
+pub fn Frame.round(mut f: Frame, r: ui.Rect, radius: f32, c: ui.Color) { f.push_rect(ui.PaintRect { at: r, fill: c, radius }) }
+pub fn Frame.boxed(mut f: Frame, r: ui.Rect, radius: f32, c: ui.Color, edge: ui.Color) {
+    f.push_rect(ui.PaintRect { at: r, fill: c, radius, border_w: 1.0, border_color: edge })
+}
+pub fn Frame.dot(mut f: Frame, cx: f32, cy: f32, d: f32, c: ui.Color) { f.round(ui.Rect.new(cx - d / 2.0, cy - d / 2.0, d, d), d / 2.0, c) }
+
+pub fn Frame.line(mut f: Frame, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: ui.Color) { f.curve([x0, y0, x0, y0, x1, y1, x1, y1], w, c) }
+/// Cubic curve: start, two control points, end. A curve whose controls sit on its ends is a line.
+pub fn Frame.curve(mut f: Frame, p: [f32; 8], w: f32, c: ui.Color) {
+    f.open_layer()
+    f.curves.push(Curve { p, w, color: c })
+    let l = f.layers.len() - 1u64
+    f.layers[l].c1 = f.curves.len()
+}
+
+pub fn Frame.width(f: Frame, s: str, i: Ink) -> f32 { f.g.width(s, i.size, i.face) }
+
+/// One line of text, centred in `h`, cut with an ellipsis when it is wider than `w`. Returns the width it took.
+pub fn Frame.text(mut f: Frame, x: f32, y: f32, w: f32, h: f32, s: str, i: Ink) -> f32 {
+    if s.is_empty() || w <= 0.0 { return 0.0 }
+    let full = f.width(s, i)
+    let c = f.clip_now()
+    if y >= c.y + c.h || y + h <= c.y || x >= c.x + c.w { return std.f32.min(full, w) }
+    f.open_layer()
+    let off = f.buf.len()
+    let used = full
+    if full <= w + 0.5 {
+        f.buf.push(s)
+    } else {
+        let dots = f.g.width("…", i.size, i.face)
+        let cut = f.fit(s, w - dots, i)
+        f.buf.push(s[0u64..cut])
+        f.buf.push("…")
+        used = w
+    }
+    let line = i.size * 1.4
+    // A little extra room: the table ignores kerning, and the host cuts text that does not fit its box.
+    let slack: f32 = if i.align == .Left { 8.0 } else { 0.0 }
+    f.marks.push(Mark { at: ui.Rect.new(x, y + (h - line) / 2.0, w + slack, line), ink: i, off, len: f.buf.len() - off })
+    let l = f.layers.len() - 1u64
+    f.layers[l].m1 = f.marks.len()
+    used
+}
+
+/// The longest prefix of `s` (in bytes) that fits in `w`.
+fn Frame.fit(f: Frame, s: str, w: f32, i: Ink) -> u64 {
+    let used: f32 = 0.0
+    let at = 0u64
+    while at < s.len() {
+        let next = at + 1u64
+        while next < s.len() && (s.byte(next) & 0xC0u8) == 0x80u8 { next += 1u64 }
+        used += f.g.width(s[at..next], i.size, i.face)
+        if used > w { return at }
+        at = next
+    }
+    at
+}
+
+pub fn Frame.icon(mut f: Frame, x: f32, y: f32, w: f32, h: f32, code: u32, size: f32, c: ui.Color) {
+    let _ = f.text(x, y, w, h, std.text.from_scalar(code), Ink { color: c, size, face: .Icon, align: .Center })
+}
+
+/// Register something clickable and tell whether the pointer is over it. `label` is what screen readers and tests see.
+pub fn Frame.spot(mut f: Frame, r: ui.Rect, act: Act, label: str, cursor: ui.PointerCursor = .Default) -> bool {
+    let seen = overlap(f.clip_now(), r)
+    if seen.w <= 0.0 || seen.h <= 0.0 { return false }
+    let off = f.buf.len()
+    f.buf.push(label)
+    f.spots.push(Spot { r: seen, box: r, act, cursor, off, len: label.len() })
+    inside(seen, f.px, f.py)
+}
+
+/// Is the pointer over `r` right now?
+pub fn Frame.over(f: Frame, r: ui.Rect) -> bool { inside(overlap(f.clip_now(), r), f.px, f.py) }
+
+/// The topmost spot at a point.
+pub fn Frame.hit(f: Frame, x: f32, y: f32) -> Option<Spot> {
+    let i = f.spots.len()
+    while i > 0u64 {
+        i -= 1u64
+        if inside(f.spots[i].r, x, y) { return .Some(f.spots[i]) }
+    }
+    .None
+}
+
+/// A scrolling column. Returns how far to shift its content. Draws the thin thumb. Call `unclip` when done.
+pub fn Frame.scroll(mut f: Frame, r: ui.Rect, id: ScrollId, offset: f32, content_h: f32) -> f32 {
+    let max = std.f32.max(0.0, content_h - r.h)
+    let at = std.f32.max(0.0, std.f32.min(offset, max))
+    f.wheels.push(Wheel { r: overlap(f.clip_now(), r), id, max, page: r.h })
+    if max > 0.0 {
+        let th = std.f32.max(24.0, r.h * r.h / content_h)
+        let ty = r.y + (r.h - th) * at / max
+        let bar = ui.Rect.new(r.x + r.w - 9.0, ty, 9.0, th)
+        let hot = f.spot(bar, .Thumb(id), "scrollbar") || f.pressed == .Thumb(id)
+        f.lift()
+        f.round(ui.Rect.new(r.x + r.w - 5.0, ty, 3.0, th), 1.5, veil(if hot { 0.34 } else { 0.14 }))
+    }
+    f.clip(r)
+    at
+}
+
+// ---- small parts used all over the app ----
+
+/// Text button without a frame: fills on hover.
+pub fn Frame.text_button(mut f: Frame, x: f32, y: f32, h: f32, pad: f32, label: str, tip: str, act: Act, i: Ink) -> f32 {
+    let w = f.width(label, i) + 2.0 * pad
+    let r = ui.Rect.new(x, y, w, h)
+    let hot = f.spot(r, act, tip)
+    if hot { f.round(r, 4.0, rgb(HOVER)) }
+    let _ = f.text(x, y, w, h, label, Ink { color: if hot { rgb(INK) } else { i.color }, align: .Center, ..i })
+    w
+}
+
+/// Square icon button.
+pub fn Frame.icon_button(mut f: Frame, x: f32, y: f32, side: f32, code: u32, tip: str, act: Act, on: bool = false, size: f32 = 16.0) -> bool {
+    let r = ui.Rect.new(x, y, side, side)
+    let hot = f.spot(r, act, tip)
+    if hot || on { f.round(r, 5.0, rgb(if hot { HOVER } else { SELECTED })) }
+    f.icon(x, y, side, side, code, size, rgb(if hot || on { INK } else { INK_2 }))
+    hot
+}
+
+/// Key hint such as "Alt+E".
+pub fn Frame.kbd(mut f: Frame, x: f32, cy: f32, s: str) -> f32 {
+    let i = ink(INK_2, 10.0, .Mono)
+    let w = f.width(s, i) + 12.0
+    f.boxed(ui.Rect.new(x, cy - 8.5, w, 17.0), 4.0, rgb(RAISED), veil(LINE))
+    let _ = f.text(x, cy - 8.5, w, 17.0, s, i.centered())
+    w
+}
+
+// ---- to the screen ----
+
+fn font_of(g: Gauge, i: Ink) -> ui.Font {
+    let face = match i.face { .Ui => ui.FACE_REGULAR, .Semi => ui.FACE_SEMIBOLD, .Mono => g.mono_face, .Icon => g.icon_face }
+    ui.Font { explicit_face: true, ..ui.Font.aligned(i.size, face, i.align) }
+}
+
+fn draw_curves(f: Frame, from: u64, to: u64, clip: ui.Rect, mut c: ui.canvas.Ctx) {
+    for i in from..to {
+        let k = f.curves[i]
+        let st = ui.canvas.StrokeStyle { width: k.w, ink: k.color }
+        let a = ui.canvas.Pt { x: k.p[0] - clip.x, y: k.p[1] - clip.y }
+        let b = ui.canvas.Pt { x: k.p[2] - clip.x, y: k.p[3] - clip.y }
+        let d = ui.canvas.Pt { x: k.p[4] - clip.x, y: k.p[5] - clip.y }
+        let e = ui.canvas.Pt { x: k.p[6] - clip.x, y: k.p[7] - clip.y }
+        if k.p[0] == k.p[2] && k.p[1] == k.p[3] { c.line(a, e, st) } else { c.cubic_bezier(a, b, d, e, st) }
+    }
+}
+
+/// Put the frame on the scene: one node per layer, one more per labelled spot for screen readers.
+pub fn show(d: Desk, mut v: ui.View<u64>) {
+    let f = d.frame
+    v.stack("win", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(CANVAS)), clip_children: true }) }) { mut v =>
+        for ix in 0u64..f.layers.len() {
+            let l = f.layers[ix]
+            v.stack_at("at", ix, ui.Box { h: .Fill, pad: ui.Insets { left: l.clip.x, top: l.clip.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.stack("layer", ui.Box { w: .Fixed { pt: l.clip.w }, h: .Fixed { pt: l.clip.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    if l.pane != 0u32 {
+                        if d.app.term_ix(l.pane) is .Some(ti) { ui.terminal.view_pane(d.app.terms[ti].st, mut v) }
+                    } else {
+                        for i in l.r0..l.r1 {
+                            let r = f.rects[i]
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.at.x - l.clip.x, r.at.y - l.clip.y, r.at.w, r.at.h), ..r })
+                        }
+                        for i in l.m0..l.m1 {
+                            let k = f.marks[i]
+                            let _ = v.paint_text(f.buf[k.off..k.off + k.len], ui.PaintText {
+                                at: ui.Rect.new(k.at.x - l.clip.x, k.at.y - l.clip.y, k.at.w, k.at.h), color: k.ink.color, font: font_of(f.g, k.ink),
+                            })
+                        }
+                        let from = l.c0
+                        while from < l.c1 {
+                            let to = std.num.min(from + 40u64, l.c1)
+                            v.stack_at("curves", from, ui.Box { h: .Fill }) { mut v =>
+                                v.canvas("c", ui.Size { w: l.clip.w, h: l.clip.h }) { mut c, _t => draw_curves(f, from, to, l.clip, mut c) }
+                            }
+                            from = to
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

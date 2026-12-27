@@ -1,0 +1,601 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Room {
+    Run,
+    Review,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Axis {
+    Row,
+    Column,
+}
+
+@derive(Eq, Show)
+pub enum Node {
+    Pane { id: u32 },
+    Split { axis: Axis, first: Node, second: Node },
+}
+
+@derive(Eq, Show)
+pub struct Space {
+    pub id: u32,
+    pub name: str,
+    pub cwd: str,
+    pub root: Node,
+    pub focused: u32,
+    pub pinned: Vec<(u32, str)>,
+}
+
+@derive(Eq, Show)
+pub struct Layout {
+    pub spaces: Vec<Space>,
+    pub active: u32,
+    pub room: Room,
+    pub recent: Vec<str>,
+    pub last_id: u32,
+}
+
+@derive(Eq, Show)
+pub enum LayoutOp {
+    AddSpace { name: str, cwd: str },
+    SwitchSpace { id: u32 },
+    CloseSpace { id: u32 },
+    ToggleRoom,
+    SetRoom { room: Room },
+    SplitPane { id: u32, axis: Axis },
+    ClosePane { id: u32 },
+    FocusPane { id: u32 },
+    PinPane { id: u32, command: str },
+    SetSpaceCwd { id: u32, cwd: str },
+}
+
+priv fn folder_name(cwd: str) -> str {
+    let name_opt: Option<str> = try {
+        .Some(std.path.file_name_in(std.path.host_flavor(), cwd)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match name_opt {
+        .Some(n) => if n.is_empty() { "workspace" } else { n },
+        .None => "workspace",
+    }
+}
+
+pub fn Node.panes(n: Node, mut out: Vec<u32>) {
+    match n {
+        .Pane { id } => out.push(id),
+        .Split { first, second, .. } => {
+            Node.panes(first, mut out)
+            Node.panes(second, mut out)
+        },
+    }
+}
+
+priv fn node_contains(n: Node, target: u32) -> bool {
+    match n {
+        .Pane { id } => id == target,
+        .Split { first, second, .. } => node_contains(first, target) || node_contains(second, target),
+    }
+}
+
+priv fn node_first_pane(n: Node) -> u32 {
+    match n {
+        .Pane { id } => id,
+        .Split { first, .. } => node_first_pane(first),
+    }
+}
+
+priv fn node_with_split(n: Node, target: u32, axis: Axis, new_id: u32) -> Node {
+    match n {
+        .Pane { id } => {
+            if id == target {
+                .Split {
+                    axis,
+                    first: .Pane { id: target },
+                    second: .Pane { id: new_id },
+                }
+            } else {
+                .Pane { id }
+            }
+        },
+        .Split { axis: own_axis, first, second } => .Split {
+            axis: own_axis,
+            first: node_with_split(first, target, axis, new_id),
+            second: node_with_split(second, target, axis, new_id),
+        },
+    }
+}
+
+priv fn node_without(n: Node, target: u32) -> Option<Node> {
+    match n {
+        .Pane { id } => if id == target { .None } else { .Some(.Pane { id }) },
+        .Split { axis, first, second } => {
+            match (node_without(first, target), node_without(second, target)) {
+                (.Some(a), .Some(b)) => .Some(.Split { axis, first: a, second: b }),
+                (.Some(only), .None) => .Some(only),
+                (.None, .Some(only)) => .Some(only),
+                (.None, .None) => .None,
+            }
+        },
+    }
+}
+
+pub fn Layout.initial(cwd: str) -> Layout {
+    let first = Space {
+        id: 1u32,
+        name: folder_name(cwd),
+        cwd: cwd.clone(),
+        root: .Pane { id: 2u32 },
+        focused: 2u32,
+        pinned: [],
+    }
+    Layout {
+        spaces: [first],
+        active: 1u32,
+        room: .Run,
+        recent: [],
+        last_id: 2u32,
+    }
+}
+
+pub fn Layout.active_ix(l: Layout) -> u64 {
+    for i in 0u64..l.spaces.len() {
+        if l.spaces[i].id == l.active {
+            return i
+        }
+    }
+    0u64
+}
+
+priv fn layout_index_of(l: Layout, id: u32) -> u64 fails { Fail } {
+    for i in 0u64..l.spaces.len() {
+        if l.spaces[i].id == id {
+            return i
+        }
+    }
+    fail Fail { message: "no space with id ${id}" }
+}
+
+priv fn layout_remember(mut l: Layout, cwd: str) {
+    let next: Vec<str> = Vec.with_capacity(20u64)
+    next.push(cwd.clone())
+    for p in l.recent {
+        if next.len() >= 20u64 {
+            break
+        }
+        if !eq_ignore_ascii_case(p, cwd) {
+            next.push(p.clone())
+        }
+    }
+    l.recent = next
+}
+
+priv fn layout_fresh_id(mut l: Layout) -> u32 {
+    l.last_id = l.last_id + 1u32
+    l.last_id
+}
+
+priv fn pinned_remove(mut pinned: Vec<(u32, str)>, target: u32) {
+    let next: Vec<(u32, str)> = Vec.with_capacity(pinned.len())
+    for entry in pinned {
+        if entry.0 != target {
+            next.push((entry.0, entry.1.clone()))
+        }
+    }
+    pinned = next
+}
+
+priv fn pinned_set(mut pinned: Vec<(u32, str)>, target: u32, cmd: str) {
+    let next: Vec<(u32, str)> = Vec.with_capacity(pinned.len() + 1u64)
+    let inserted = false
+    for entry in pinned {
+        if entry.0 == target {
+            if !inserted {
+                next.push((target, cmd.clone()))
+                inserted = true
+            }
+        } else {
+            if !inserted && entry.0 > target {
+                next.push((target, cmd.clone()))
+                inserted = true
+            }
+            next.push((entry.0, entry.1.clone()))
+        }
+    }
+    if !inserted {
+        next.push((target, cmd.clone()))
+    }
+    pinned = next
+}
+
+/// Applies one layout op. On failure `l` is unchanged.
+pub fn Layout.apply(mut l: Layout, move op: LayoutOp) fails { Fail } {
+    match move op {
+        .AddSpace { name, cwd } => {
+            let trimmed = name.trim()
+            let clean_name = if trimmed.is_empty() { folder_name(cwd) } else { trimmed }
+            let sid = layout_fresh_id(mut l)
+            let pid = layout_fresh_id(mut l)
+            layout_remember(mut l, cwd)
+            l.active = sid
+            l.spaces.push(Space {
+                id: sid,
+                name: clean_name,
+                cwd,
+                root: .Pane { id: pid },
+                focused: pid,
+                pinned: [],
+            })
+        },
+        .SwitchSpace { id } => {
+            let _ = layout_index_of(l, id)?
+            l.active = id
+        },
+        .CloseSpace { id } => {
+            let index = layout_index_of(l, id)?
+            if l.spaces.len() == 1u64 {
+                fail Fail { message: "cannot close the last space" }
+            }
+            let closed_cwd = l.spaces[index].cwd.clone()
+            let next_spaces: Vec<Space> = Vec.with_capacity(l.spaces.len() - 1u64)
+            let i: u64 = 0u64
+            let old_spaces = std.mem.take(mut l.spaces)
+            for sp in move old_spaces {
+                if i != index {
+                    next_spaces.push(move sp)
+                }
+                i = i + 1u64
+            }
+            l.spaces = next_spaces
+            layout_remember(mut l, closed_cwd)
+            if l.active == id {
+                let neighbor = std.num.min(index, l.spaces.len() - 1u64)
+                l.active = l.spaces[neighbor].id
+            }
+        },
+        .ToggleRoom => {
+            l.room = match l.room {
+                .Run => .Review,
+                .Review => .Run,
+            }
+        },
+        .SetRoom { room } => {
+            l.room = room
+        },
+        .SplitPane { id, axis } => {
+            let ai = Layout.active_ix(l)
+            if !node_contains(l.spaces[ai].root, id) {
+                fail Fail { message: "no pane with id ${id} in the active space" }
+            }
+            let new_pane = layout_fresh_id(mut l)
+            let new_root = node_with_split(l.spaces[ai].root, id, axis, new_pane)
+            l.spaces[ai].root = new_root
+            l.spaces[ai].focused = new_pane
+        },
+        .ClosePane { id } => {
+            let ai = Layout.active_ix(l)
+            if !node_contains(l.spaces[ai].root, id) {
+                fail Fail { message: "no pane with id ${id} in the active space" }
+            }
+            let .Some(new_root) = node_without(l.spaces[ai].root, id) else {
+                fail Fail { message: "cannot close the last pane in a space" }
+            }
+            pinned_remove(mut l.spaces[ai].pinned, id)
+            if l.spaces[ai].focused == id {
+                l.spaces[ai].focused = node_first_pane(new_root)
+            }
+            l.spaces[ai].root = new_root
+        },
+        .FocusPane { id } => {
+            let ai = Layout.active_ix(l)
+            if !node_contains(l.spaces[ai].root, id) {
+                fail Fail { message: "no pane with id ${id} in the active space" }
+            }
+            l.spaces[ai].focused = id
+        },
+        .PinPane { id, command } => {
+            let ai = Layout.active_ix(l)
+            if !node_contains(l.spaces[ai].root, id) {
+                fail Fail { message: "no pane with id ${id} in the active space" }
+            }
+            let trimmed = command.trim()
+            if trimmed.is_empty() {
+                pinned_remove(mut l.spaces[ai].pinned, id)
+            } else {
+                pinned_set(mut l.spaces[ai].pinned, id, trimmed)
+            }
+        },
+        .SetSpaceCwd { id, cwd } => {
+            let index = layout_index_of(l, id)?
+            let old_auto = folder_name(l.spaces[index].cwd)
+            if l.spaces[index].name == old_auto {
+                l.spaces[index].name = folder_name(cwd)
+            }
+            l.spaces[index].cwd = cwd.clone()
+            layout_remember(mut l, cwd)
+        },
+    }
+}
+
+priv fn write_node_json(mut w: std.json.Writer, n: Node) {
+    w.begin_object()
+    match n {
+        .Pane { id } => {
+            w.field_str("type", "pane")
+            w.field_u64("id", id.to_u64())
+        },
+        .Split { axis, first, second } => {
+            w.field_str("type", "split")
+            let ax = match axis {
+                .Row => "row",
+                .Column => "column",
+            }
+            w.field_str("axis", ax)
+            w.key("first")
+            write_node_json(mut w, first)
+            w.key("second")
+            write_node_json(mut w, second)
+        },
+    }
+    w.end_object()
+}
+
+pub fn encode_layout_json(l: Layout) -> str {
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.key("spaces")
+    w.begin_array()
+    for sp in l.spaces {
+        w.begin_object()
+        w.field_u64("id", sp.id.to_u64())
+        w.field_str("name", sp.name)
+        w.field_str("cwd", sp.cwd)
+        w.key("root")
+        write_node_json(mut w, sp.root)
+        w.field_u64("focused", sp.focused.to_u64())
+        w.key("pinned")
+        w.begin_object()
+        for entry in sp.pinned {
+            w.field_str("${entry.0}", entry.1)
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("activeSpace", l.active.to_u64())
+    let room_s = match l.room {
+        .Run => "run",
+        .Review => "review",
+    }
+    w.field_str("room", room_s)
+    w.key("recent")
+    w.begin_array()
+    for r in l.recent {
+        w.str(r)
+    }
+    w.end_array()
+    w.end_object()
+    let compact = std.json.Writer.finish(move w)
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
+priv fn json_u32_field(v: std.json.Value, key: str) -> u32 fails { Fail } {
+    let .Some(fv) = v.get_view(key) else {
+        fail Fail { message: "missing field ${key}" }
+    }
+    let .Some(n) = fv.as_u64() else {
+        fail Fail { message: "invalid integer field ${key}" }
+    }
+    if n > 4294967295u64 {
+        fail Fail { message: "integer out of u32 range: ${key}" }
+    }
+    n.to_u32()
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> str fails { Fail } {
+    let .Some(fv) = v.get_view(key) else {
+        fail Fail { message: "missing field ${key}" }
+    }
+    let .Some(s) = fv.as_str() else {
+        fail Fail { message: "invalid string field ${key}" }
+    }
+    s
+}
+
+priv fn decode_node_json(v: std.json.Value) -> Node fails { Fail } {
+    if !v.is_object() {
+        fail Fail { message: "root node must be object" }
+    }
+    let kind = json_str_field(v, "type")?
+    if kind == "pane" {
+        let id = json_u32_field(v, "id")?
+        return .Pane { id }
+    }
+    if kind == "split" {
+        let ax_s = json_str_field(v, "axis")?
+        let axis: Axis = if ax_s == "row" {
+            .Row
+        } else if ax_s == "column" {
+            .Column
+        } else {
+            fail Fail { message: "unknown axis: ${ax_s}" }
+        }
+        let .Some(fv) = v.get_view("first") else {
+            fail Fail { message: "missing split first" }
+        }
+        let .Some(sv) = v.get_view("second") else {
+            fail Fail { message: "missing split second" }
+        }
+        return .Split {
+            axis,
+            first: decode_node_json(fv)?,
+            second: decode_node_json(sv)?,
+        }
+    }
+    fail Fail { message: "unknown node type: ${kind}" }
+}
+
+priv fn decode_pinned_json(v: std.json.Value) -> Vec<(u32, str)> fails { Fail } {
+    let pinned: Vec<(u32, str)> = []
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let pid = try {
+                    std.num.parse_u32(keys[i])?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail Fail { message: "invalid pinned pane id" },
+                }
+                let .Some(cmd) = values[i].as_str() else {
+                    fail Fail { message: "invalid pinned command" }
+                }
+                pinned_set(mut pinned, pid, cmd)
+            }
+        },
+        _ => fail Fail { message: "pinned must be object" },
+    }
+    pinned
+}
+
+priv fn decode_layout_json(raw: str, fallback_cwd: str) -> Layout fails { Fail } {
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail Fail { message: "invalid layout json" },
+    }
+    if !root.is_object() {
+        fail Fail { message: "layout root must be object" }
+    }
+    let .Some(spaces_v) = root.get_view("spaces") else {
+        fail Fail { message: "missing spaces" }
+    }
+    if !spaces_v.is_array() {
+        fail Fail { message: "spaces must be array" }
+    }
+    let spaces: Vec<Space> = []
+    let n_spaces = spaces_v.len()
+    for i in 0u64..n_spaces {
+        let .Some(sv) = spaces_v.at_view(i) else { continue }
+        if !sv.is_object() {
+            fail Fail { message: "space must be object" }
+        }
+        let id = json_u32_field(sv, "id")?
+        let name = json_str_field(sv, "name")?
+        let cwd = json_str_field(sv, "cwd")?
+        let .Some(rv) = sv.get_view("root") else {
+            fail Fail { message: "missing space root" }
+        }
+        let node = decode_node_json(rv)?
+        let focused = json_u32_field(sv, "focused")?
+        let pinned: Vec<(u32, str)> = match sv.get_view("pinned") {
+            .Some(pv) => decode_pinned_json(pv)?,
+            .None => [],
+        }
+        let valid_focused = if node_contains(node, focused) { focused } else { node_first_pane(node) }
+        spaces.push(Space {
+            id,
+            name,
+            cwd,
+            root: node,
+            focused: valid_focused,
+            pinned,
+        })
+    }
+
+    let active = json_u32_field(root, "activeSpace")?
+    let room_s = json_str_field(root, "room")?
+    let room: Room = if room_s == "run" {
+        .Run
+    } else if room_s == "review" {
+        .Review
+    } else {
+        fail Fail { message: "unknown room: ${room_s}" }
+    }
+
+    let recent: Vec<str> = []
+    if root.get_view("recent") is .Some(rec_v) {
+        if !rec_v.is_array() {
+            fail Fail { message: "recent must be array" }
+        }
+        for i in 0u64..rec_v.len() {
+            let .Some(item) = rec_v.at_view(i) else { continue }
+            let .Some(s) = item.as_str() else {
+                fail Fail { message: "recent entry must be string" }
+            }
+            recent.push(s)
+        }
+    }
+
+    // Repair invariants matching original `LayoutState::repair_after_load`.
+    if spaces.len() == 0u64 {
+        return Layout.initial(fallback_cwd)
+    }
+    let max_id: u32 = 2u32
+    let has_active = false
+    for sp in spaces {
+        if sp.id > max_id { max_id = sp.id }
+        if sp.id == active { has_active = true }
+        let ids: Vec<u32> = []
+        Node.panes(sp.root, mut ids)
+        for pid in ids {
+            if pid > max_id { max_id = pid }
+        }
+    }
+    let final_active = if has_active { active } else { spaces[0u64].id }
+    Layout {
+        spaces,
+        active: final_active,
+        room,
+        recent,
+        last_id: max_id,
+    }
+}
+
+pub fn load_layout(path: str, fallback_cwd: str) -> Layout needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        return Layout.initial(fallback_cwd)
+    }
+    try {
+        decode_layout_json(raw, fallback_cwd)?
+    } catch {
+        Fail { .. } => {
+            // Preserve unreadable layout instead of silently overwriting it on next save.
+            let _ = try {
+                std.sys.Fs.rename(path, "${path}.bad")?
+            } catch {
+                std.sys.IoError { .. } => (),
+            }
+            Layout.initial(fallback_cwd)
+        },
+    }
+}
+
+pub fn save_layout(path: str, l: Layout) needs { std.sys.Fs } fails { Fail } {
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent_in(flavor, path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail Fail { message: "mkdir failed: ${io_text(e)}" },
+            }
+        }
+    }
+    let json = encode_layout_json(l)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(json))?
+    } catch {
+        e => fail Fail { message: "save layout failed: ${io_text(e)}" },
+    }
+}

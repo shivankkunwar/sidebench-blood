@@ -1,0 +1,28 @@
+/// The code and diff editor.
+namespace sidebench
+@derive(Copy, Eq, Show) pub enum EdAct {
+    Prev, Next, Collapse, Layout, StageHunk, OpenFile, Minimap, KeepMine, LoadDisk,
+    Text { left: bool }, Gutter(u32), Revert(u32), Unfold(u32), Map,
+    FindPrev, FindNext, FindCase, FindWord, FindOne, FindAll, FindClose,
+}
+pub struct EdView { inline: bool, collapse: bool, minimap: bool }
+pub fn EdView.new() -> EdView { EdView { inline: false, collapse: false, minimap: true } }
+pub struct Ed { right: code.Buffer, hash: str, crlf: bool, bom: bool, readonly: bool }
+pub fn view_editor(m: App, mut f: Frame, r: ui.Rect) {}
+pub fn App.in_conflict(m: App) -> bool { false }
+fn App.keep_scroll(mut m: App) {}
+fn App.restore_scroll(mut m: App) {}
+fn App.jump_to_line(mut m: App, b: u64, t: u64) {}
+fn App.put_text(mut m: App, b: u64, t: u64, move left: Option<str>, move doc: Option<core.Doc>, right: str) {}
+fn App.set_conflict(mut m: App, b: u64, t: u64, move c: Option<(str, str)>) {}
+fn App.saved_text(mut m: App, b: u64, t: u64, move text: str, move hash: str, formatted: bool) {}
+fn App.on_staged(mut m: App, sid: u32, uid: u32, text: str) {}
+fn App.type_in_editor(mut m: App, s: str) {}
+fn App.key_editor(mut m: App, code: i32, mods: u32) -> bool { false }
+fn App.ed_act(mut m: App, a: EdAct) {}
+fn Desk.press_editor(mut d: Desk, a: EdAct, mods: u32) {}
+fn Desk.drag_editor(mut d: Desk) {}
+fn App.find_changed(mut m: App) {}
+fn App.find_step(mut m: App, back: bool) {}
+fn App.replace_step(mut m: App) {}
+fn App.close_find(mut m: App) {}

@@ -1,0 +1,311 @@
+namespace core
+
+priv fn init_test_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let _ = run_git(dir, ["init", "-b", "main"], false)?
+    let _ = run_git(dir, ["config", "user.name", "Test User"], false)?
+    let _ = run_git(dir, ["config", "user.email", "test@example.com"], false)?
+    std.sys.Fs.write(std.path.join(dir, "hello.txt"), std.bytes.of_str("line1\nline2\nline3\n"))?
+    stage(dir, "hello.txt")?
+    let _ = commit(dir, "initial commit", false)?
+}
+
+test "status set_index commit and graph work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-git-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cwd = tmp.path().clone()
+        init_test_repo(cwd)?
+
+        std.sys.Fs.write(
+            std.path.join(cwd, "hello.txt"),
+            std.bytes.of_str("line1\nchanged\nline3\nextra\n"),
+        )?
+        let st = status(cwd)?
+        assert st.is_repo
+        assert st.branch == "main"
+        assert st.files.len() == 1u64
+        assert st.files[0u64].unstaged == 77u8
+
+        // Partial hunk stage via set_index (stage line2 change, leave extra unstaged).
+        set_index(cwd, "hello.txt", "line1\nchanged\nline3\n")?
+        let st2 = status(cwd)?
+        assert st2.files[0u64].staged == 77u8
+        assert st2.files[0u64].unstaged == 77u8
+
+        let staged_blob = read_blob(cwd, ":hello.txt")?
+        assert staged_blob == .Some("line1\nchanged\nline3\n")
+
+        let _ = commit(cwd, "stage partial hunk", false)?
+        let graph = log_graph(cwd, 10u64)?
+        assert graph.len() == 2u64
+        assert graph[0u64].subject == "stage partial hunk"
+        assert graph[0u64].is_head
+
+        switch_branch(cwd, "feat/test", true)?
+        let bs = branches(cwd)?
+        let found_feat = false
+        for b in bs {
+            if b.name == "feat/test" && b.current {
+                found_feat = true
+            }
+        }
+        assert found_feat
+    }
+}
+
+test "set_index preserves crlf and bom and handles monorepo subfolders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-bom-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        init_test_repo(root)?
+        let _ = run_git(root, ["config", "core.autocrlf", "false"], false)?
+
+        let pkg = std.path.join(root, "pkg")
+        std.sys.Fs.make_dir_all(pkg)?
+        let raw = std.bytes.Bytes.new()
+        raw.push_byte(0xEFu8)
+        raw.push_byte(0xBBu8)
+        raw.push_byte(0xBFu8)
+        raw.push_str("one\r\ntwo\r\nthree\r\n")
+        std.sys.Fs.write(std.path.join(pkg, "win.txt"), std.bytes.Bytes.into_vec(move raw))?
+        stage(root, "pkg/win.txt")?
+        let _ = commit(root, "add bom crlf file", false)?
+
+        let raw2 = std.bytes.Bytes.new()
+        raw2.push_byte(0xEFu8)
+        raw2.push_byte(0xBBu8)
+        raw2.push_byte(0xBFu8)
+        raw2.push_str("one\r\nTWO\r\nthree\r\n")
+        std.sys.Fs.write(std.path.join(pkg, "win.txt"), std.bytes.Bytes.into_vec(move raw2))?
+
+        let st = status(pkg)?
+        assert st.files.len() == 1u64
+        assert st.files[0u64].path == "win.txt"
+        assert toplevel_or_self(pkg) == std.sys.Fs.resolve(root)?
+
+        set_index(pkg, "win.txt", "one\nTWO\nthree\n")?
+        let raw_idx = run_git(pkg, ["cat-file", "blob", ":./win.txt"], true)?
+        let iv = raw_idx.view_of()
+        assert has_utf8_bom(iv)
+        let body = std.text.from_utf8_slice(iv[3u64..iv.len])?
+        assert body == "one\r\nTWO\r\nthree\r\n"
+
+        // commit_files from subfolder strips prefix too
+        let graph = log_graph(pkg, 5u64)?
+        let cfiles = commit_files(pkg, graph[0u64].hash)?
+        assert cfiles.len() == 1u64
+        assert cfiles[0u64].path == "win.txt"
+        assert cfiles[0u64].status == 65u8
+    }
+}
+
+test "unborn branch stage unstage all and non-repo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-unborn-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cwd = tmp.path().clone()
+
+        // Not a repo yet
+        assert toplevel_or_self(cwd) == cwd
+        let non_st = status(cwd)?
+        assert !non_st.is_repo
+        assert log_graph(cwd, 10u64)?.len() == 0u64
+
+        // Unborn repo
+        let _ = run_git(cwd, ["init", "-b", "main"], false)?
+        let _ = run_git(cwd, ["config", "user.name", "Test User"], false)?
+        let _ = run_git(cwd, ["config", "user.email", "test@example.com"], false)?
+        std.sys.Fs.write(std.path.join(cwd, "a.txt"), std.bytes.of_str("alpha\n"))?
+        std.sys.Fs.write(std.path.join(cwd, "b.txt"), std.bytes.of_str("beta\n"))?
+
+        let st0 = status(cwd)?
+        assert st0.is_repo
+        assert st0.branch == "main"
+        assert st0.files.len() == 2u64
+        assert st0.files[0u64].untracked
+        assert log_graph(cwd, 10u64)?.len() == 0u64
+
+        stage(cwd, "")?
+        let st1 = status(cwd)?
+        assert st1.files.len() == 2u64
+        assert st1.files[0u64].staged == 65u8
+
+        unstage(cwd, "a.txt")?
+        let st2 = status(cwd)?
+        let a_untracked = false
+        let b_staged = false
+        for f in st2.files {
+            if f.path == "a.txt" && f.untracked { a_untracked = true }
+            if f.path == "b.txt" && f.staged == 65u8 { b_staged = true }
+        }
+        assert a_untracked && b_staged
+
+        unstage(cwd, "")?
+        let st3 = status(cwd)?
+        assert st3.files[0u64].untracked
+        assert st3.files[1u64].untracked
+
+        // stage_all_if_none commits untracked files on unborn branch
+        let _ = commit(cwd, "first commit", true)?
+        assert status(cwd)?.files.len() == 0u64
+    }
+}
+
+test "rename shows as delete plus add and discard works" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-ren-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cwd = tmp.path().clone()
+        init_test_repo(cwd)?
+
+        // Rename hello.txt -> renamed.txt and stage both
+        std.sys.Fs.rename(std.path.join(cwd, "hello.txt"), std.path.join(cwd, "renamed.txt"))?
+        stage(cwd, "")?
+        let st = status(cwd)?
+        assert st.files.len() == 2u64
+        let saw_del = false
+        let saw_add = false
+        for f in st.files {
+            if f.path == "hello.txt" && f.staged == 68u8 { saw_del = true }
+            if f.path == "renamed.txt" && f.staged == 65u8 { saw_add = true }
+        }
+        assert saw_del && saw_add
+
+        unstage(cwd, "")?
+        discard(cwd, "hello.txt", false)?
+        discard(cwd, "renamed.txt", true)?
+        assert status(cwd)?.files.len() == 0u64
+    }
+}
+
+test "merge graph lanes and commit_action" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-merge-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cwd = tmp.path().clone()
+        init_test_repo(cwd)?
+
+        switch_branch(cwd, "side", true)?
+        std.sys.Fs.write(std.path.join(cwd, "side.txt"), std.bytes.of_str("side work\n"))?
+        let _ = commit(cwd, "side commit\n\nwith body", true)?
+        let side_hash = log_graph(cwd, 1u64)?[0u64].hash.clone()
+
+        switch_branch(cwd, "main", false)?
+        std.sys.Fs.write(std.path.join(cwd, "main.txt"), std.bytes.of_str("main work\n"))?
+        let _ = commit(cwd, "main commit", true)?
+
+        let _ = run_git(cwd, ["merge", "--no-ff", "side", "-m", "merge side"], false)?
+        let graph = log_graph(cwd, 20u64)?
+        assert graph.len() == 4u64
+        assert graph[0u64].subject == "merge side"
+        assert graph[0u64].parents.len() == 2u64
+        assert graph[0u64].parent_lanes.len() == 2u64
+        assert graph[0u64].parent_lanes[0u64] == 0u32
+        assert graph[0u64].parent_lanes[1u64] == 1u32
+        // One of the middle commits passes lane 0 or 1 straight through
+        let saw_pass = graph[1u64].pass_lanes.len() > 0u64 || graph[2u64].pass_lanes.len() > 0u64
+        assert saw_pass
+        // Root commit receives two incoming lanes
+        assert graph[3u64].incoming_lanes.len() == 2u64
+
+        // commit_action tests
+        let full_msg = commit_action(cwd, side_hash, .Message, "")?
+        assert full_msg == "side commit\n\nwith body"
+        let _ = commit_action(cwd, side_hash, .CreateTag, "v1.0")?
+        let _ = commit_action(cwd, side_hash, .CreateBranch, "from-side")?
+        let bs = branches(cwd)?
+        let on_from_side = false
+        for b in bs {
+            if b.name == "from-side" && b.current { on_from_side = true }
+        }
+        assert on_from_side
+
+        // Bad hash and bad ref name fail cleanly
+        let bad_h = try {
+            let _ = commit_action(cwd, "not-a-hash", .Message, "")?
+            false
+        } catch {
+            Fail { message } => message.contains("not a commit id"),
+        }
+        assert bad_h
+
+        let bad_n = try {
+            let _ = commit_action(cwd, side_hash, .CreateTag, "-bad")?
+            false
+        } catch {
+            Fail { message } => message == "enter a valid name",
+        }
+        assert bad_n
+
+        let _ = commit_action(cwd, side_hash, .CheckoutDetached, "")?
+        let det_st = status(cwd)?
+        assert det_st.branch == "(detached)"
+    }
+}
+
+test "publish pull push and sync against local bare remote" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-sync-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let bare = std.path.join(tmp.path(), "remote.git")
+        let repo_a = std.path.join(tmp.path(), "a")
+        let repo_b = std.path.join(tmp.path(), "b")
+        std.sys.Fs.make_dir_all(bare)?
+        std.sys.Fs.make_dir_all(repo_a)?
+
+        let _ = run_git(bare, ["init", "--bare", "-b", "main"], false)?
+        init_test_repo(repo_a)?
+        let _ = run_git(repo_a, ["remote", "add", "origin", bare.clone()], false)?
+
+        // Publish sets upstream and pushes
+        let _ = sync(repo_a, .Publish)?
+        let st_a = status(repo_a)?
+        assert st_a.upstream == .Some("origin/main")
+        assert st_a.ahead == 0u32 && st_a.behind == 0u32
+
+        // Clone into repo_b, make a commit, push it
+        let _ = run_git(tmp.path(), ["clone", bare.clone(), repo_b.clone()], false)?
+        let _ = run_git(repo_b, ["config", "user.name", "User B"], false)?
+        let _ = run_git(repo_b, ["config", "user.email", "b@example.com"], false)?
+        std.sys.Fs.write(std.path.join(repo_b, "from_b.txt"), std.bytes.of_str("from b\n"))?
+        let _ = commit(repo_b, "b commit", true)?
+        let _ = sync(repo_b, .Push)?
+
+        // Fetch in repo_a shows behind == 1, then Pull brings it in
+        let _ = sync(repo_a, .Fetch)?
+        assert status(repo_a)?.behind == 1u32
+        let _ = sync(repo_a, .Pull)?
+        assert status(repo_a)?.behind == 0u32
+        assert std.sys.Fs.exists(std.path.join(repo_a, "from_b.txt"))?
+
+        // Local commit in repo_a + Sync pushes it
+        std.sys.Fs.write(std.path.join(repo_a, "from_a.txt"), std.bytes.of_str("from a\n"))?
+        let _ = commit(repo_a, "a commit", true)?
+        assert status(repo_a)?.ahead == 1u32
+        let _ = sync(repo_a, .Sync)?
+        assert status(repo_a)?.ahead == 0u32
+    }
+}
+
+test "two megabyte file set_index and read_blob without deadlock" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-big-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cwd = tmp.path().clone()
+        init_test_repo(cwd)?
+
+        // Build ~2.1 MB of repeating text lines
+        let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
+        let buf = std.bytes.Bytes.with_capacity(2_200_000u64)
+        for _i in 0u64..34_000u64 {
+            buf.push_str(chunk)
+        }
+        let big_text = buf.to_str()?
+        assert big_text.len() > 2_000_000u64
+
+        set_index(cwd, "big.txt", big_text)?
+        let got = read_blob(cwd, ":big.txt")?
+        assert got == .Some(big_text)
+    }
+}

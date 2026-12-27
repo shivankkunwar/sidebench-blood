@@ -1,0 +1,434 @@
+/// Spaces, their folders and their terminals: what changes when the layout, a shell or git says so.
+namespace sidebench
+
+const NS_MS: u64 = 1_000_000
+const COOLDOWN: u64 = 1_000_000_000
+const PORT_EVERY: u64 = 3_000_000_000
+
+/// Apply one layout change and everything that follows from it.
+pub fn App.apply(mut m: App, op: core.LayoutOp) {
+    let was = m.space_id()
+    let ok = try { m.lay.apply(op.clone())?; true } catch { core.Fail { message } => { m.say(message); false } }
+    if !ok { return }
+    m.lay_dirty = true
+    m.dirty = true
+    m.prune()
+    m.place()
+    if m.space_id() != was { m.space_changed() }
+    match op {
+        .FocusPane { id } => m.follow(id),
+        .ToggleRoom | .SetRoom { .. } | .SwitchSpace { .. } | .AddSpace { .. } => {
+            let id = m.space_id()
+            m.refresh(id, m.reviewing(), true)
+            if m.reviewing() { m.ensure_files(false) }
+        }
+        .CloseSpace { .. } => { let id = m.space_id(); m.refresh(id, m.reviewing(), true) }
+        _ => {}
+    }
+    m.focus_home()
+}
+
+/// Forget terminals and folders that are gone.
+fn App.prune(mut m: App) {
+    let live = Vec.new<u32>()
+    for s in m.lay.spaces { s.root.panes(mut live); live.push(QUICK + s.id) }
+    let i = 0u64
+    while i < m.terms.len() {
+        if live.contains(m.terms[i].id) { i += 1u64; continue }
+        if m.terms[i].run != 0u64 { m.out.push(.Kill { run: m.terms[i].run }) }
+        if m.focus == .Term(m.terms[i].id) { m.focus = .None }
+        let _ = m.terms.try_remove(i)
+    }
+    let k = 0u64
+    while k < m.repos.len() { if m.space_ix(m.repos[k].id) is .None { let _ = m.repos.try_remove(k) } else { k += 1u64 } }
+    for s in m.lay.spaces { if m.repo_ix(s.id) is .None { m.repos.push(Repo.new(s.id)) } }
+    m.prune_benches()
+}
+
+/// Work out where every terminal is and tell those whose grid changed.
+pub fn App.place(mut m: App) {
+    let stage = m.stage(.Run)
+    for si in 0u64..m.lay.spaces.len() {
+        let slots = Vec.new<Slot>()
+        let bars = Vec.new<Bar>()
+        lay_out(m.lay.spaces[si].root, m.lay.spaces[si].id, "r", stage, m.prefs, mut slots, mut bars)
+        let on = si == m.six() && !m.reviewing()
+        for s in slots {
+            let r = ui.Rect.new(s.r.x, s.r.y + PANE_BAR_H, s.r.w, std.f32.max(0.0, s.r.h - PANE_BAR_H))
+            m.put_term(s.id, m.lay.spaces[si].cwd.clone(), r, on)
+        }
+        if si == m.six() { m.slots = move slots; m.bars = move bars }
+    }
+    let here = QUICK + m.space_id()
+    for i in 0u64..m.terms.len() { if m.terms[i].id >= QUICK && m.terms[i].id != here { m.terms[i].seen = false } }
+    let open = m.drawer && m.reviewing()
+    if open || m.term_ix(here) is .Some(_) { m.put_term(here, m.cwd(), m.drawer_grid(), open) }
+}
+
+fn App.put_term(mut m: App, id: u32, cwd: str, r: ui.Rect, seen: bool) {
+    let ix = m.term_ix(id) ?? m.terms.len()
+    if ix == m.terms.len() { m.terms.push(Term.new(id, cwd, m.font)) }
+    m.terms[ix].seen = seen
+    let t = m.terms[ix].r
+    if r.w >= 20.0 && r.h >= 20.0 && (t.w != r.w || t.h != r.h) {
+        m.terms[ix].r = r
+        m.term_input(id, .Resize { width_pt: r.w, height_pt: r.h })
+    }
+    m.terms[ix].r = r
+    if m.terms[ix].run == 0u64 && !m.terms[ix].exited { m.start_shell(ix) }
+}
+
+fn App.start_shell(mut m: App, ix: u64) {
+    m.terms[ix].run = m.next_run
+    m.next_run += 1u64
+    m.terms[ix].exited = false
+    m.terms[ix].got_byte = false
+    m.terms[ix].told = m.terms[ix].st.term.size()
+    m.out.push(.Spawn { id: m.terms[ix].id })
+}
+
+/// The command pinned to a pane, or "".
+pub fn App.pinned(m: App, pane: u32) -> str {
+    for s in m.lay.spaces { for p in s.pinned { if p.0 == pane { return p.1.clone() } } }
+    ""
+}
+
+// ---- terminals ----
+
+pub fn App.term_input(mut m: App, id: u32, input: ui.terminal.PaneInput) {
+    let ix = m.term_ix(id) ?? m.terms.len()
+    if ix == m.terms.len() { return }
+    let acts = Vec.new<ui.terminal.PaneAction>()
+    m.terms[ix].st.handle_input(input, m.now, mut acts)
+    m.term_acts(ix, move acts)
+}
+
+fn App.term_acts(mut m: App, ix: u64, move acts: Vec<ui.terminal.PaneAction>) {
+    for a in move acts {
+        match move a {
+            .SendBytes(bytes) => {
+                if !m.terms[ix].exited { m.out.push(.Send { run: m.terms[ix].run, bytes: move bytes }) }
+                else if has_byte(bytes.view_of(), 13u8) { m.start_shell(ix) }
+            }
+            .ResizePty { size, .. } => {
+                if size == m.terms[ix].told { m.terms[ix].tell_at = 0u64 }
+                else { m.terms[ix].tell_at = if m.drag is .None { m.now } else { m.now + 120u64 * NS_MS } }
+            }
+            .CopyText(s) => m.out.push(.Clip(move s)),
+            .RequestPaste => m.out.push(.Paste),
+            .OpenLink(t) => m.open_link(m.terms[ix].id, t),
+            .Bell => { m.terms[ix].watch.bell(); m.dirty = true }
+            .CwdChanged(uri) => {
+                if parse_osc7(uri) is .Some(dir) {
+                    if dir != m.terms[ix].cwd {
+                        m.terms[ix].cwd = dir
+                        m.follow(m.terms[ix].id)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn App.open_link(mut m: App, pane: u32, t: ui.terminal.LinkTarget) {
+    match t {
+        .Url(u) => m.out.push(.Url(u.clone())),
+        .File { path, line, .. } => {
+            let six = m.space_ix(m.space_of(pane) ?? m.space_id()) ?? m.six()
+            let rel = link_path(path, m.lay.spaces[six].cwd)
+            let sid = m.lay.spaces[six].id
+            if sid != m.space_id() { m.apply(.SwitchSpace { id: sid }) }
+            m.show_file(rel, (line ?? 0u64).to_u32())
+        }
+    }
+}
+
+/// Open a file in the Review room, from anywhere.
+pub fn App.show_file(mut m: App, path: str, line: u32) {
+    if !m.reviewing() { m.apply(.SetRoom { room: .Review }) }
+    m.open_tab(path, .File, true, line)
+}
+
+/// Bytes from a shell. `run` tells old shells from new ones.
+pub fn App.on_output(mut m: App, run: u64, bytes: [u8]) needs { ui.terminal.KittyTransferSys } {
+    for ix in 0u64..m.terms.len() {
+        if m.terms[ix].run != run { continue }
+        if !m.terms[ix].got_byte {
+            m.terms[ix].got_byte = true
+            m.out.push(.Metric("pty_first_byte\",\"sessionId\":${m.terms[ix].id},\"ms\":${ms(m.now)},\"webgl\":true"))
+        }
+        let acts = Vec.new<ui.terminal.PaneAction>()
+        m.terms[ix].st.feed_local_deferred(bytes, m.now, m.limits, mut acts)
+        let before = m.terms[ix].watch.state
+        m.terms[ix].watch.feed(bytes, m.now)
+        if m.terms[ix].watch.state != before { m.dirty = true }
+        m.take_ports(ix)
+        m.term_acts(ix, move acts)
+        return
+    }
+}
+
+pub fn ms(ns: u64) -> str { std.text.fmt_f32_fixed((ns / 10_000u64).to_f32() / 100.0, 2u64) }
+
+pub fn App.on_exit(mut m: App, run: u64) needs { ui.terminal.KittyTransferSys } {
+    for ix in 0u64..m.terms.len() {
+        if m.terms[ix].run != run || m.terms[ix].exited { continue }
+        m.terms[ix].exited = true
+        m.term_note(ix, "\r\n\u{1b}[90m[process exited — press Enter to restart]\u{1b}[0m\r\n")
+        return
+    }
+}
+
+pub fn App.on_spawn_failed(mut m: App, id: u32, why: str) needs { ui.terminal.KittyTransferSys } {
+    if m.term_ix(id) is .Some(ix) {
+        m.terms[ix].exited = true
+        m.term_note(ix, "\r\n[sidebench] PTY unavailable: ${why}\r\n")
+    }
+}
+
+fn App.term_note(mut m: App, ix: u64, s: str) needs { ui.terminal.KittyTransferSys } {
+    let acts = Vec.new<ui.terminal.PaneAction>()
+    m.terms[ix].st.feed_local_deferred(std.bytes.of_str(s).view_of(), m.now, m.limits, mut acts)
+    m.terms[ix].watch.stop()
+    m.dirty = true
+}
+
+fn App.take_ports(mut m: App, ix: u64) {
+    if m.terms[ix].watch.ports.is_empty() { return }
+    let found = std.mem.replace(mut m.terms[ix].watch.ports, Vec.new<u16>())
+    let sid = m.space_of(m.terms[ix].id) ?? 0u32
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r == m.repos.len() { return }
+    for p in found { if !m.repos[r].ports.contains(p) { m.repos[r].ports.push(p); m.port_at = m.now } }
+}
+
+// ---- following `cd` ----
+
+/// Point the space at the repo its focused shell stands in.
+pub fn App.follow(mut m: App, pane: u32) {
+    let sid = m.space_of(pane) ?? 0u32
+    let t = m.term_ix(pane) ?? m.terms.len()
+    if t == m.terms.len() || !m.leads(sid, pane) { return }
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r == m.repos.len() { return }
+    let dir = m.terms[t].cwd.clone()
+    let six = m.space_ix(sid) ?? 0u64
+    if same_path(dir, m.lay.spaces[six].cwd) { return }
+    m.repos[r].follow += 1u32
+    m.out.push(.Job { space: sid, tag: .Follow { pane, seq: m.repos[r].follow, dir: dir.clone() }, cwd: dir.clone(), job: .Toplevel { cwd: dir.clone() } })
+}
+
+/// Does this shell decide the folder of its space?
+fn App.leads(m: App, sid: u32, pane: u32) -> bool {
+    let six = m.space_ix(sid) ?? m.lay.spaces.len()
+    six < m.lay.spaces.len() && (m.lay.spaces[six].focused == pane || pane == QUICK + sid)
+}
+
+fn App.on_root(mut m: App, sid: u32, pane: u32, seq: u32, root: str) {
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r == m.repos.len() || m.repos[r].follow != seq || !m.leads(sid, pane) { return }
+    let six = m.space_ix(sid) ?? 0u64
+    if same_path(root, m.lay.spaces[six].cwd) { return }
+    if m.has_unsaved(sid) { m.say("Save or close edited files to follow cd"); return }
+    let ok = try { m.lay.apply(.SetSpaceCwd { id: sid, cwd: root.clone() })?; true } catch { core.Fail { .. } => false }
+    if !ok { return }
+    m.lay_dirty = true
+    m.dirty = true
+    m.repos[r].status = .None
+    m.repos[r].commits = .None
+    m.repos[r].branches.clear()
+    m.repos[r].files = .None
+    m.repos[r].busy = false
+    m.repos[r].walking = false
+    m.out.push(.Metric("space_follow_cwd\",\"spaceId\":${sid}"))
+    m.folder_changed(sid)
+    let here = m.reviewing() && sid == m.space_id()
+    m.refresh(sid, here, true)
+    if here { m.ensure_files(true) }
+}
+
+// ---- git status ----
+
+/// Ask for a fresh git status; `full` also reads the log and branches. At most one runs per space
+/// and at most one a second starts, unless `now`.
+pub fn App.refresh(mut m: App, sid: u32, full: bool, now: bool) {
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r == m.repos.len() { return }
+    let want = if full { 2u8 } else { 1u8 }
+    if m.repos[r].busy || (!now && m.now < m.repos[r].last_run + COOLDOWN && m.repos[r].last_run != 0u64) {
+        m.repos[r].again = std.num.max(m.repos[r].again, want)
+        if !m.repos[r].busy && m.repos[r].due == 0u64 { m.repos[r].due = std.num.max(m.repos[r].last_run + COOLDOWN, m.now + 50u64 * NS_MS) }
+        return
+    }
+    m.repos[r].busy = true
+    m.repos[r].full = full || m.repos[r].again == 2u8
+    m.repos[r].again = 0u8
+    m.repos[r].due = 0u64
+    m.repos[r].last_run = m.now
+    let six = m.space_ix(sid) ?? 0u64
+    m.out.push(.Job { space: sid, tag: .Status, cwd: m.lay.spaces[six].cwd.clone(), job: .Status })
+}
+
+pub fn App.refresh_here(mut m: App) { let id = m.space_id(); m.refresh(id, true, true) }
+
+pub fn App.ensure_files(mut m: App, force: bool) {
+    let sid = m.space_id()
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r == m.repos.len() || m.repos[r].walking || (!force && m.repos[r].files is .Some(_)) { return }
+    m.repos[r].walking = true
+    m.job(.Files, .ListFiles)
+}
+
+/// The answer to a background job. Answers about a folder the space has left are dropped.
+pub fn App.on_done(mut m: App, sid: u32, tag: Tag, cwd: str, move done: core.Done) {
+    if tag is .Follow { pane, seq, dir } {
+        let root = match done { .Toplevel(p) => p.clone(), _ => dir.clone() }
+        m.on_root(sid, pane, seq, root)
+        return
+    }
+    if tag is .Ports {
+        m.port_busy = false
+        if done is .OpenPorts(open) {
+            for i in 0u64..m.repos.len() {
+                let live = Vec.new<u16>()
+                for p in m.repos[i].ports { if open.contains(p) { live.push(p) } }
+                live.sort()
+                if live != m.repos[i].live { m.repos[i].live = move live; m.dirty = true }
+            }
+        }
+        return
+    }
+    if tag is .Git { .. } { m.git_busy = false; m.dirty = true }
+    let six = m.space_ix(sid) ?? m.lay.spaces.len()
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if six == m.lay.spaces.len() || r == m.repos.len() || m.lay.spaces[six].cwd != cwd { return }
+    m.dirty = true
+    match tag {
+        .Status => {
+            m.repos[r].busy = false
+            if move done is .Status(st) {
+                let moved = match m.repos[r].status { .Some(old) => old.head_oid != st.head_oid, .None => false }
+                let need = m.repos[r].full || m.repos[r].commits is .None || moved
+                if st.is_repo && need {
+                    m.out.push(.Job { space: sid, tag: .Log, cwd: cwd.clone(), job: .Log { limit: 150u64 } })
+                    m.out.push(.Job { space: sid, tag: .Branches, cwd: cwd.clone(), job: .Branches })
+                } else if !st.is_repo {
+                    m.repos[r].commits = .Some(Vec.new<core.CommitRow>())
+                    m.repos[r].branches.clear()
+                }
+                m.out.push(.Metric("git_refresh\",\"spaceId\":${sid},\"full\":${need},\"isRepo\":${st.is_repo},\"changed\":${st.files.len()},\"ms\":${ms(m.now - m.repos[r].last_run)}"))
+                m.repos[r].status = .Some(move st)
+            }
+            if m.repos[r].again != 0u8 { m.refresh(sid, m.repos[r].again == 2u8, false) }
+        }
+        .Log => if move done is .Log(rows) { m.repos[r].commits = .Some(move rows) },
+        .Branches => if move done is .Branches(b) { m.repos[r].branches = move b },
+        .Files => {
+            m.repos[r].walking = false
+            let files = match move done { .Files(f) => move f, _ => Vec.new<str>() }
+            m.out.push(.Metric("tree_files\",\"spaceId\":${sid},\"count\":${files.len()}"))
+            m.repos[r].files = .Some(move files)
+            if sid == m.space_id() { m.files_changed() }
+        }
+        .Search { seq } => m.on_hits(seq, move done),
+        .CommitFiles => if move done is .CommitFiles { hash, files } { m.on_commit_files(hash, move files) },
+        .Message { subject } => {
+            let body = match done { .Did(s) => s.clone(), _ => "" }
+            m.out.push(.Clip(if body.trim().is_empty() { subject.clone() } else { body }))
+            m.say("Copied commit message")
+        }
+        .Load { tab, gen } => m.on_loaded(sid, tab, gen, move done),
+        .Save { tab, path } => m.on_saved(sid, tab, path, move done),
+        .StageHunk { tab, text, path } => {
+            if done is .Failed(why) { m.say("Stage hunk failed: ${why}"); return }
+            m.on_staged(sid, tab, text)
+            m.say("Staged hunk in ${path}")
+            m.refresh(sid, true, true)
+        }
+        .Git { note, clear_commit } => {
+            if done is .Failed(why) { m.say(why); return }
+            if clear_commit { m.fields[FieldId.Commit.ix()] = Field.new("Message") }
+            m.say(note)
+            m.refresh(sid, true, true)
+            m.reload_after_git()
+        }
+        .Create { path, is_dir } => {
+            if done is .Failed(why) { m.say("Create failed: ${why}"); return }
+            m.ensure_files(true)
+            m.refresh(sid, true, true)
+            if !is_dir { m.open_tab(path, .File, true, 0u32) }
+        }
+        _ => {}
+    }
+}
+
+// ---- time ----
+
+/// Run every timer that is due.
+pub fn App.tick(mut m: App, now: u64) {
+    m.now = now
+    if m.toast_until != 0u64 && now >= m.toast_until { m.toast = ""; m.toast_until = 0u64; m.dirty = true }
+    if m.blinks() && now >= m.blink_at { m.blink = !m.blink; m.blink_at = now + BLINK_NS; m.dirty = true }
+    for i in 0u64..m.terms.len() {
+        let before = m.terms[i].watch.state
+        let settled = m.terms[i].watch.tick(now)
+        if m.terms[i].watch.state != before { m.dirty = true }
+        m.take_ports(i)
+        if settled { if m.space_of(m.terms[i].id) is .Some(sid) { m.refresh(sid, false, false) } }
+        if m.terms[i].tell_at != 0u64 && now >= m.terms[i].tell_at && m.drag is .None { m.tell_size(i) }
+        let acts = Vec.new<ui.terminal.PaneAction>()
+        m.terms[i].st.tick(now, mut acts)
+        m.term_acts(i, move acts)
+    }
+    for r in 0u64..m.repos.len() {
+        if m.repos[r].due != 0u64 && now >= m.repos[r].due && !m.repos[r].busy {
+            m.repos[r].due = 0u64
+            m.refresh(m.repos[r].id, m.repos[r].again == 2u8, true)
+        }
+    }
+    if !m.port_busy && now >= m.port_at {
+        m.port_at = now + PORT_EVERY
+        let all = Vec.new<u16>()
+        for r in m.repos { for p in r.ports { if !all.contains(p) { all.push(p) } } }
+        if !all.is_empty() { m.port_busy = true; m.job(.Ports, .Ports { ports: move all }) }
+    }
+    m.search_tick()
+}
+
+/// Tell the shell about its new grid.
+fn App.tell_size(mut m: App, i: u64) {
+    m.terms[i].tell_at = 0u64
+    let size = m.terms[i].st.term.size()
+    if size == m.terms[i].told || m.terms[i].run == 0u64 || m.terms[i].exited { return }
+    m.terms[i].told = size
+    m.out.push(.Resize { run: m.terms[i].run, size })
+    m.out.push(.Metric("pty_resize\",\"sessionId\":${m.terms[i].id},\"cols\":${size.cols},\"rows\":${size.rows}"))
+}
+
+fn App.blinks(m: App) -> bool { m.active_window && (m.focus is .Field(_) || m.focus == .Editor) }
+
+/// When the next timer is due.
+pub fn App.deadline(m: App) -> u64 {
+    let d = std.u64.MAX
+    if m.toast_until != 0u64 { d = std.num.min(d, m.toast_until) }
+    if m.blinks() { d = std.num.min(d, m.blink_at) }
+    for t in m.terms {
+        let w = t.watch.deadline()
+        if w != 0u64 { d = std.num.min(d, w) }
+        if t.tell_at != 0u64 && m.drag is .None { d = std.num.min(d, t.tell_at) }
+        if t.st.next_tick_deadline_ns(m.now) is .Some(k) { d = std.num.min(d, k) }
+        if t.seen { if t.st.next_animation_deadline_ns() is .Some(k) { d = std.num.min(d, k) } }
+    }
+    for r in m.repos {
+        if r.due != 0u64 && !r.busy { d = std.num.min(d, r.due) }
+        if !r.ports.is_empty() && !m.port_busy { d = std.num.min(d, m.port_at) }
+    }
+    let s = m.search_deadline()
+    if s != 0u64 { std.num.min(d, s) } else { d }
+}
+
+fn has_byte(b: [u8], x: u8) -> bool {
+    for c in b { if c == x { return true } }
+    false
+}

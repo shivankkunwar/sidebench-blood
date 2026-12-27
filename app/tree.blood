@@ -1,0 +1,12 @@
+/// Explorer: the file tree of the active space.
+namespace sidebench
+@derive(Copy, Eq, Show) pub enum TreeAct { Row(u32), NewFile, NewFolder, Refresh, CollapseAll, Entry }
+pub struct Tree { at: u32 }
+pub fn Tree.new() -> Tree { Tree { at: 0u32 } }
+pub fn view_tree(m: App, mut f: Frame, r: ui.Rect) { let _ = f.text(r.x + 20.0, r.y, r.w, 32.0, "EXPLORER", ink(0xCCCCCC, 11.0)) }
+pub fn App.tree_act(mut m: App, a: TreeAct, clicks: u32) { m.dirty = true }
+pub fn App.key_tree(mut m: App, code: i32, mods: u32) -> bool { false }
+/// The list of files of the active space is new.
+pub fn App.files_changed(mut m: App) { m.dirty = true }
+pub fn App.submit_entry(mut m: App) { m.dirty = true }
+pub fn App.cancel_entry(mut m: App) { m.dirty = true }

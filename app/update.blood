@@ -1,0 +1,602 @@
+/// What input does: pointer, wheel, keys and text, and what each button means.
+namespace sidebench
+
+/// The app and the last frame it drew. Clicks are answered by looking at that frame.
+pub struct Desk {
+    app: App
+    frame: Frame
+    x: f32
+    y: f32
+    /// What was pressed and not yet released.
+    held: Act
+    right: bool
+    clicks: u32
+    click_at: u64
+    click_x: f32
+    click_y: f32
+    /// The key that was just used as a shortcut also sends its character; drop that.
+    eat_text: bool
+    over: Act
+}
+
+pub fn Desk.new(move app: App, move g: Gauge) -> Desk {
+    Desk { app: move app, frame: Frame.new(move g), x: FAR, y: FAR, held: .None, right: false, clicks: 0u32, click_at: 0u64, click_x: 0.0, click_y: 0.0, eat_text: false, over: .None }
+}
+
+/// The pointer shape for what lies under it.
+pub fn Desk.cursor(d: Desk) -> ui.PointerCursor {
+    match d.app.drag {
+        .Rail { .. } | .Side { .. } => return .ResizeEW,
+        .GitSplit { .. } | .Drawer { .. } => return .ResizeNS,
+        .Select(_) | .Text { .. } => return .Text,
+        _ => {}
+    }
+    if d.frame.hit(d.x, d.y) is .Some(s) {
+        if s.act is .Pane(id) { if d.app.term_ix(id) is .Some(t) { return if d.app.terms[t].st.hover is .Some(_) { .Pointer } else { .Text } } }
+        return s.cursor
+    }
+    .Default
+}
+
+/// Where the text caret is. A height of 0 means nothing takes text.
+pub fn Desk.caret(d: Desk) -> ui.Rect {
+    if d.app.focus is .Term(id) {
+        if d.app.covered() { return ui.Rect.zero() }
+        let ix = d.app.term_ix(id) ?? return ui.Rect.zero()
+        if !d.app.terms[ix].seen { return ui.Rect.zero() }
+        let c = d.app.terms[ix].st.metrics
+        let r = d.app.terms[ix].r
+        return match d.app.terms[ix].st.snap.cursor {
+            .Visible { row, col, .. } => ui.Rect.new(r.x + c.pad_x + col.to_f32() * c.cell_w, r.y + c.pad_y + row.to_f32() * c.cell_h, c.cell_w, c.cell_h),
+            _ => ui.Rect.zero(),
+        }
+    }
+    d.frame.caret ?? ui.Rect.zero()
+}
+
+/// Build the frame for the current state.
+pub fn Desk.draw(mut d: Desk) {
+    d.frame.reset(d.app.w, d.app.h, d.x, d.y, d.held)
+    view(d.app, mut d.frame)
+}
+
+@derive(Copy, Eq, Show) pub enum Cmd {
+    ToggleRoom, RunRoom, ReviewRoom, NewSpace, OpenFolder, SplitRight, SplitBottom, Close, Sidebar, Explorer, Search, Git, Drawer, QuickOpen, Save,
+}
+
+/// The app's own shortcuts. The main key is Alt on Windows and Linux and Cmd on macOS, so Ctrl
+/// stays free for shells and agents.
+pub fn shortcut(code: i32, mods: u32, mac: bool, review: bool, in_term: bool) -> Option<Cmd> {
+    let primary = (mods & 1u32) != 0u32
+    let shift = (mods & 2u32) != 0u32
+    let alt = (mods & 4u32) != 0u32
+    let fourth = (mods & 8u32) != 0u32
+    let ctrl = if mac { fourth } else { primary }
+    let meta = if mac { primary } else { fourth }
+    let k = if code >= 65i32 && code <= 90i32 { code + 32i32 } else { code }
+    if (k == 96i32 || k == 126i32) && ctrl && !meta && !alt { return .Some(.ToggleRoom) }
+    if k == 121i32 && ctrl && shift && !alt && !meta { return .Some(.ToggleRoom) }
+    if !mac && ctrl && !alt && !meta { return if k == 115i32 && !shift && !in_term && review { .Some(.Save) } else { .None } }
+    let main = if mac { meta && !ctrl && !alt } else { alt && !ctrl && !meta }
+    if !main { return .None }
+    match (k, shift) {
+        (49, false) => .Some(.RunRoom),
+        (50, false) => .Some(.ReviewRoom),
+        (101, false) => .Some(.ToggleRoom),
+        (110, false) => .Some(.NewSpace),
+        (110, true) => .Some(.OpenFolder),
+        (100, false) => if review { .None } else { .Some(.SplitRight) },
+        (100, true) => if review { .None } else { .Some(.SplitBottom) },
+        (119, false) => .Some(.Close),
+        (112, false) => .Some(.QuickOpen),
+        (101, true) => .Some(.Explorer),
+        (102, true) => .Some(.Search),
+        (103, true) => .Some(.Git),
+        (98, false) => if review { .Some(.Sidebar) } else { .None },
+        (106, false) => if review { .Some(.Drawer) } else { .None },
+        (115, false) => if review { .Some(.Save) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn App.run_cmd(mut m: App, c: Cmd) {
+    let pane = m.lay.spaces[m.six()].focused
+    match c {
+        .ToggleRoom => m.apply(.ToggleRoom),
+        .RunRoom => m.set_room(.Run),
+        .ReviewRoom => m.set_room(.Review),
+        .NewSpace => m.new_space(),
+        .OpenFolder => m.out.push(.PickFolder),
+        .SplitRight => m.apply(.SplitPane { id: pane, axis: .Row }),
+        .SplitBottom => m.apply(.SplitPane { id: pane, axis: .Column }),
+        .Close => {
+            if !m.reviewing() { m.apply(.ClosePane { id: pane }) }
+            else if m.drawer && m.focus == .Term(QUICK + m.space_id()) { m.toggle_drawer() }
+            else if m.active_tab() is .Some(t) { m.close_tab(t) }
+        }
+        .Sidebar => { m.side = !m.side; m.dirty = true }
+        .Explorer => m.show_view(.Explorer),
+        .Search => m.show_view(.Search),
+        .Git => m.show_view(.Git),
+        .Drawer => m.toggle_drawer(),
+        .QuickOpen => if m.top is .Quick { m.close_top() } else { m.open_quick() },
+        .Save => m.save_tab(false),
+    }
+}
+
+pub fn App.set_room(mut m: App, room: core.Room) { if m.lay.room != room { m.apply(.SetRoom { room }) } }
+
+/// A new space opens where the focused shell stands.
+pub fn App.new_space(mut m: App) {
+    let pane = m.lay.spaces[m.six()].focused
+    let cwd = match m.term_ix(pane) { .Some(t) => m.terms[t].cwd.clone(), .None => "" }
+    if cwd.is_empty() { cwd = m.cwd() }
+    m.apply(.AddSpace { name: "", cwd })
+}
+
+/// A folder from the picker or the command line becomes a space.
+pub fn App.open_folder(mut m: App, dir: str) { m.apply(.AddSpace { name: "", cwd: dir.clone() }) }
+
+/// First look at the saved layout: open its terminals and read its folder.
+pub fn App.start(mut m: App, now: u64) {
+    m.now = now
+    m.prune()
+    m.place()
+    m.focus_home()
+    let id = m.space_id()
+    m.refresh(id, true, true)
+    if m.reviewing() { m.ensure_files(false) }
+}
+
+pub fn App.show_view(mut m: App, v: ReviewView) {
+    m.set_room(.Review)
+    m.view = v
+    m.side = true
+    m.dirty = true
+    if v == .Explorer { m.ensure_files(false) }
+    if v == .Search { m.focus_field(.Search) }
+}
+
+pub fn App.toggle_drawer(mut m: App) {
+    m.drawer = !m.drawer
+    m.dirty = true
+    m.place()
+    if m.drawer && m.reviewing() { m.focus_on(.Term(QUICK + m.space_id())) } else if !m.drawer { m.focus = .None; m.focus_home() }
+}
+
+// ---- from the window ----
+
+/// One event from the window. `ime` is the text of an input method event.
+pub fn Desk.on_host(mut d: Desk, ev: ui.engine.HostEvent, ime: str) {
+    match ev.kind {
+        ui.engine.EV_RESIZE => d.app.resize(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0),
+        ui.engine.EV_MOVE => d.on_move(ev),
+        ui.engine.EV_DOWN => d.on_down(ev),
+        ui.engine.EV_UP => d.on_up(ev),
+        ui.engine.EV_SCROLL => d.on_wheel(ev),
+        ui.engine.EV_KEY => d.on_key(ev),
+        ui.engine.EV_QUIT => d.app.quit = true,
+        ui.engine.EV_FOCUS => d.app.on_window_focus(true),
+        ui.engine.EV_BLUR => { d.app.on_window_focus(false); d.held = .None; d.app.drag = .None }
+        ui.engine.EV_TEXT => {
+            if d.eat_text { return }
+            if d.app.focus is .Term(id) { if !d.app.covered() { d.to_term(id, ev, ime) } }
+            else if ev.b >= 32i32 && ev.b != 127i32 && (ev.b < 0xF700i32 || ev.b > 0xF8FFi32) { d.app.type_text(std.text.from_scalar(ev.b.to_u32())) }
+        }
+        ui.engine.EV_COMMIT | ui.engine.EV_PREEDIT | ui.engine.EV_KEY_UP | ui.engine.EV_MODS => {
+            if d.app.focus is .Term(id) { if !d.app.covered() { d.to_term(id, ev, ime) } }
+            else if ev.kind == ui.engine.EV_COMMIT { d.app.type_text(ime) }
+        }
+        _ => {}
+    }
+}
+
+pub fn App.resize(mut m: App, w: f32, h: f32) {
+    if m.w == w && m.h == h { return }
+    m.w = w
+    m.h = h
+    m.dirty = true
+    m.place()
+}
+
+pub fn App.on_window_focus(mut m: App, on: bool) {
+    if m.active_window == on { return }
+    m.active_window = on
+    m.dirty = true
+    if m.focus is .Term(id) { m.term_input(id, .Focus(on)) }
+    if on { let id = m.space_id(); m.refresh(id, m.reviewing(), false) } else if m.top is .Menu { .. } { m.close_top() }
+}
+
+/// Hand an event to a terminal, with pointer positions counted from its own corner.
+fn Desk.to_term(mut d: Desk, id: u32, ev: ui.engine.HostEvent, ime: str) {
+    let ix = d.app.term_ix(id) ?? d.app.terms.len()
+    if ix == d.app.terms.len() { return }
+    let r = d.app.terms[ix].r
+    let local = ev
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        local.a = ev.a - (r.x * 16.0).to_i32()
+        local.b = ev.b - (r.y * 16.0).to_i32()
+    }
+    let ctx = ui.terminal.InputContext { overlay_open: !(d.app.terms[ix].st.overlay is .None), has_selection: d.app.terms[ix].st.selection is .Some(_) }
+    let met = d.app.terms[ix].st.metrics
+    let grid = d.app.terms[ix].st.term.size()
+    let input = ui.terminal.translate_host_event(local, met, grid, d.x - r.x, d.y - r.y, ctx, ime, mut d.app.terms[ix].keys)
+    if input is .Some(i) { d.app.term_input(id, i) }
+}
+
+fn Desk.on_move(mut d: Desk, ev: ui.engine.HostEvent) {
+    d.x = ev.a.to_f32() / 16.0
+    d.y = ev.b.to_f32() / 16.0
+    if !(d.app.drag is .None) { d.drag_to(ev); return }
+    let act = match d.frame.hit(d.x, d.y) { .Some(s) => s.act, .None => Act.None }
+    if act is .Pane(id) { d.to_term(id, ev, "") }
+    if act == d.over { return }
+    if d.over is .Pane(old) {
+        // The pointer left the terminal: drop its link underline.
+        if d.app.term_ix(old) is .Some(ix) { if d.app.terms[ix].st.hover is .Some(_) { d.app.terms[ix].st.hover = .None; d.app.terms[ix].st.dirty = true } }
+    }
+    d.over = act
+    d.app.dirty = true
+    if act is .Menu(row) { d.app.set_menu_row(row.to_i32()) }
+    if act is .Quick(row) { d.app.quick.at = row }
+}
+
+fn Desk.on_down(mut d: Desk, ev: ui.engine.HostEvent) {
+    d.x = ev.a.to_f32() / 16.0
+    d.y = ev.b.to_f32() / 16.0
+    let button = match ui.engine.button_from_mods(ev.mods) { .Left => 0u32, .Middle => 1u32, .Right => 2u32 }
+    let near = std.f32.abs(d.x - d.click_x) < 5.0 && std.f32.abs(d.y - d.click_y) < 5.0
+    d.clicks = if near && d.app.now < d.click_at + 450_000_000u64 { d.clicks % 3u32 + 1u32 } else { 1u32 }
+    d.click_at = d.app.now
+    d.click_x = d.x
+    d.click_y = d.y
+    let act = match d.frame.hit(d.x, d.y) { .Some(s) => s.act, .None => Act.None }
+    d.app.dirty = true
+    if button == 2u32 || (d.app.mac && button == 0u32 && (ev.mods & 8u32) != 0u32) {
+        if act is .Graph(a) { d.app.graph_menu(a, d.x, d.y) }
+        else if act is .Pane(id) { d.press_pane(id, ev) }
+        return
+    }
+    if button == 1u32 {
+        if act is .Tab(t) { d.app.close_tab(t) } else if act is .Pane(id) { d.press_pane(id, ev) }
+        return
+    }
+    d.held = act
+    let double = d.clicks == 2u32
+    match act {
+        .Pane(id) => d.press_pane(id, ev),
+        .CloseTop => d.app.close_top(),
+        .RailEdge => {
+            if double { d.app.prefs.set("sb.rail.w", RAIL_W); d.app.place() }
+            else { d.app.drag = .Rail { x: d.x, w: if d.app.rail_compact() { RAIL_COMPACT } else { d.app.rail_w() } } }
+        }
+        .Divider(ix) => {
+            if double { d.app.prefs.set(d.app.bars[ix.to_u64()].key.clone(), 50.0); d.app.place() } else { d.app.drag = .Divider { ix } }
+        }
+        .SideEdge => if double { d.app.prefs.set("sb.review.sideW", 268.0) } else { d.app.drag = .Side { x: d.x, w: d.app.side_w() } },
+        .GitEdge => if double { d.app.prefs.set("sb.review.gitPct", 52.0) } else { d.app.drag = .GitSplit { y: d.app.stage(.Review).y, h: d.app.body_h() } },
+        .DrawerEdge => if double { d.app.prefs.set("sb.review.drawerH", 220.0); d.app.place() } else { d.app.drag = .Drawer { y: d.y, h: d.app.drawer_h() } },
+        .Thumb(id) => {
+            for w in d.frame.wheels {
+                if w.id == id {
+                    let track = w.page - std.f32.max(24.0, w.page * w.page / (w.max + w.page))
+                    d.app.drag = .Thumb { id, y: d.y, at: std.f32.min(d.app.scroll[id.ix()], w.max), per_pt: w.max / std.f32.max(1.0, track) }
+                }
+            }
+        }
+        .Field(id) => {
+            d.app.focus_on(.Field(id))
+            let p = d.field_pos(id)
+            let b = id.ix()
+            if d.clicks == 3u32 { code.select_line_at(mut d.app.fields[b].buf, p.line) }
+            else if double { code.select_word_at(mut d.app.fields[b].buf, p) }
+            else {
+                let from = if (ev.mods & 2u32) != 0u32 { d.app.fields[b].buf.main().anchor } else { p }
+                d.app.fields[b].buf.set_sel(code.Sel { anchor: from, head: p })
+                d.app.drag = .Select(id)
+            }
+            d.app.blink = true
+            d.app.blink_at = d.app.now + BLINK_NS
+        }
+        .Ed(a) => d.press_editor(a, ev.mods),
+        _ => {}
+    }
+}
+
+fn Desk.press_pane(mut d: Desk, id: u32, ev: ui.engine.HostEvent) {
+    if id < QUICK && d.app.lay.spaces[d.app.six()].focused != id { d.app.apply(.FocusPane { id }) }
+    d.app.focus_on(.Term(id))
+    d.app.drag = .Term(id)
+    d.to_term(id, ev, "")
+}
+
+/// The place in a field's text under the pointer.
+fn Desk.field_pos(d: Desk, id: FieldId) -> code.Pos {
+    for s in d.frame.spots { if s.act == .Field(id) { return d.app.fields[id.ix()].pos_at(d.frame.g, s.box, field_look(id), d.x, d.y) } }
+    code.Pos {}
+}
+
+fn Desk.drag_to(mut d: Desk, ev: ui.engine.HostEvent) {
+    d.app.dirty = true
+    match d.app.drag {
+        .None => {}
+        .Term(id) => d.to_term(id, ev, ""),
+        .Rail { x, w } => {
+            if d.app.rail_compact() {
+                if d.x - x > 36.0 { d.app.rail_open = true; d.app.drag = .Rail { x: d.x, w: RAIL_MIN } }
+                return
+            }
+            d.app.prefs.set("sb.rail.w", std.f32.max(RAIL_MIN, std.f32.min(RAIL_MAX, w + d.x - x)))
+            d.app.place()
+        }
+        .Divider { ix } => {
+            let i = ix.to_u64()
+            if i >= d.app.bars.len() { return }
+            let a = d.app.bars[i].area
+            let pct = if d.app.bars[i].row { (d.x - a.x) / a.w } else { (d.y - a.y) / a.h } * 100.0
+            d.app.prefs.set(d.app.bars[i].key.clone(), std.f32.max(RATIO_MIN, std.f32.min(RATIO_MAX, pct)))
+            d.app.place()
+        }
+        .Side { x, w } => d.app.prefs.set("sb.review.sideW", std.f32.max(180.0, std.f32.min(520.0, w + d.x - x))),
+        .GitSplit { y, h } => d.app.prefs.set("sb.review.gitPct", std.f32.max(22.0, std.f32.min(78.0, (d.y - y) / std.f32.max(1.0, h) * 100.0))),
+        .Drawer { y, h } => {
+            let max = std.f32.min(520.0, std.f32.floor(d.app.h * 0.65))
+            d.app.prefs.set("sb.review.drawerH", std.f32.max(120.0, std.f32.min(max, h - (d.y - y))))
+            d.app.place()
+        }
+        .Thumb { id, y, at, per_pt } => d.app.scroll_to(id, at + (d.y - y) * per_pt),
+        .Select(id) => {
+            let p = d.field_pos(id)
+            let anchor = d.app.fields[id.ix()].buf.main().anchor
+            d.app.fields[id.ix()].buf.set_sel(code.Sel { anchor, head: p })
+        }
+        .Text { .. } | .Minimap { .. } => d.drag_editor(),
+    }
+}
+
+fn Desk.on_up(mut d: Desk, ev: ui.engine.HostEvent) {
+    d.x = ev.a.to_f32() / 16.0
+    d.y = ev.b.to_f32() / 16.0
+    let held = d.held
+    let drag = d.app.drag
+    d.held = .None
+    d.app.drag = .None
+    d.app.dirty = true
+    if drag is .Term(id) {
+        d.to_term(id, ev, "")
+        d.click_link(id)
+        return
+    }
+    if !(drag is .None) { return }
+    let act = match d.frame.hit(d.x, d.y) { .Some(s) => s.act, .None => Act.None }
+    if act == held { d.click(act) }
+}
+
+/// A plain click on `file.rs:12` opens it, as in the original. Links to the web need Ctrl or Cmd.
+fn Desk.click_link(mut d: Desk, id: u32) {
+    if std.f32.abs(d.x - d.click_x) > 3.0 || std.f32.abs(d.y - d.click_y) > 3.0 || d.clicks != 1u32 { return }
+    let ix = d.app.term_ix(id) ?? d.app.terms.len()
+    if ix == d.app.terms.len() { return }
+    let target = match d.app.terms[ix].st.hover { .Some(h) => Option<ui.terminal.LinkTarget>.Some(h.target.clone()), .None => Option<ui.terminal.LinkTarget>.None }
+    if target is .Some(t) { if t is .File { line: .Some(_), .. } { d.app.open_link(id, t) } }
+}
+
+fn Desk.click(mut d: Desk, act: Act) {
+    match act {
+        .Room(r) => d.app.set_room(r),
+        .Space(id) => if d.app.space_id() != id { d.app.apply(.SwitchSpace { id }) },
+        .CloseSpace(id) => d.app.apply(.CloseSpace { id }),
+        .NewSpace => d.app.new_space(),
+        .RailToggle => d.app.rail_open = !d.app.rail_open,
+        .Port(p) => d.app.out.push(.Url("http://localhost:${p}")),
+        .Pin(id) => d.app.toggle_pin(id),
+        .Split { id, axis } => d.app.apply(.SplitPane { id, axis }),
+        .ClosePane(id) => d.app.apply(.ClosePane { id }),
+        .View(v) => d.app.pick_view(v),
+        .Drawer => d.app.toggle_drawer(),
+        .Tab(t) => d.app.pick_tab(t, d.clicks == 2u32),
+        .CloseTab(t) => d.app.close_tab(t),
+        .Ed(a) => d.app.ed_act(a),
+        .Tree(a) => d.app.tree_act(a, d.clicks),
+        .Search(a) => d.app.search_act(a),
+        .Scm(a) => d.app.scm_act(a),
+        .Graph(a) => d.app.graph_act(a),
+        .Quick(row) => d.app.pick_quick(row),
+        .Menu(row) => d.app.pick_menu(row),
+        .Answer(yes) => d.app.answer(yes),
+        _ => {}
+    }
+}
+
+pub fn App.toggle_pin(mut m: App, id: u32) {
+    if !m.pinned(id).is_empty() { m.apply(.PinPane { id, command: "" }); return }
+    if m.pin_for == id { m.pin_for = 0u32; m.focus_home(); return }
+    m.pin_for = id
+    m.fields[FieldId.Pin.ix()].put("claude")
+    m.focus_on(.Field(.Pin))
+}
+
+/// A click in the activity bar: the open view closes, another one opens.
+pub fn App.pick_view(mut m: App, v: ReviewView) {
+    if m.view == v && m.side { m.side = false; m.dirty = true } else { m.show_view(v) }
+}
+
+fn Desk.on_wheel(mut d: Desk, ev: ui.engine.HostEvent) {
+    let act = match d.frame.hit(d.x, d.y) { .Some(s) => s.act, .None => Act.None }
+    if act is .Pane(id) { d.to_term(id, ev, ""); return }
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    if ui.engine.HostEvent.input(ev, d.x, d.y) is .Some(.Wheel { dy: wy, dx: wx, precise, .. }) {
+        dy = if precise { wy } else { wy * 2.5 }
+        dx = if precise { wx } else { wx * 2.5 }
+    }
+    if (ev.mods & 2u32) != 0u32 && dx == 0.0 { dx = dy; dy = 0.0 }
+    let i = d.frame.wheels.len()
+    while i > 0u64 {
+        i -= 1u64
+        let w = d.frame.wheels[i]
+        if !inside(w.r, d.x, d.y) { continue }
+        let side = w.id == .EdX || w.id == .EdXLeft || w.id == .Tabs
+        let by = if side { if w.id == .Tabs && dx == 0.0 { dy } else { dx } } else { dy }
+        if by == 0.0 { continue }
+        let at = std.f32.min(d.app.scroll[w.id.ix()], w.max)
+        d.app.scroll_to(w.id, std.f32.min(w.max, at + by))
+        if !side { return }
+    }
+}
+
+fn Desk.on_key(mut d: Desk, ev: ui.engine.HostEvent) {
+    let mods = ev.mods & 15u32
+    let again = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+    d.eat_text = false
+    let in_term = d.app.focus is .Term(_)
+    if shortcut(ev.a, mods, d.app.mac, d.app.reviewing(), in_term) is .Some(c) {
+        d.eat_text = true
+        if !again { if d.app.top is .None || (d.app.top is .Quick && c == .QuickOpen) { d.app.run_cmd(c) } }
+        return
+    }
+    if d.app.key_top(ev.a) { d.eat_text = true; return }
+    // The space bar never arrives as text.
+    if ev.a == KEY_SPACE && (mods & 13u32) == 0u32 && !(d.app.focus is .Term(_)) { d.app.type_text(" "); return }
+    match d.app.focus {
+        .Term(id) => d.to_term(id, ev, ""),
+        .Field(id) => if d.app.key_field(id, ev.a, mods) { d.eat_text = true },
+        .Editor => if d.app.key_editor(ev.a, mods) { d.eat_text = true },
+        .Tree => if d.app.key_tree(ev.a, mods) { d.eat_text = true },
+        .None => {}
+    }
+}
+
+/// Characters for the focused field or editor.
+pub fn App.type_text(mut m: App, s: str) {
+    m.blink = true
+    m.blink_at = m.now + BLINK_NS
+    match m.focus {
+        .Field(id) => {
+            let t = if field_look(id).multi { s.clone() } else { s.replace("\r", "").replace("\n", " ") }
+            swap_sel(mut m.fields[id.ix()].buf, t)
+            m.field_changed(id)
+        }
+        .Editor => m.type_in_editor(s),
+        _ => {}
+    }
+    m.dirty = true
+}
+
+/// Clipboard text, asked for by whoever has the keyboard.
+pub fn App.paste(mut m: App, s: str) {
+    if s.is_empty() { return }
+    if m.focus is .Term(id) { m.term_input(id, .Paste(s.clone())) } else { m.type_text(s) }
+}
+
+/// Swap the selection for `s`; no auto-closing brackets in plain fields.
+fn swap_sel(mut b: code.Buffer, s: str) {
+    let sel = b.main()
+    let end = b.replace_range(sel.lo(), sel.hi(), s)
+    b.set_sel(code.Sel { anchor: end, head: end })
+}
+
+fn App.field_changed(mut m: App, id: FieldId) {
+    match id {
+        .Search => m.search_changed(),
+        .Quick => m.quick_changed(),
+        .Filter | .Branch => m.scroll_to(.Graph, 0.0),
+        .Find => m.find_changed(),
+        _ => {}
+    }
+}
+
+/// Keys in a text box. True when the key was used.
+pub fn App.key_field(mut m: App, id: FieldId, key: i32, mods: u32) -> bool {
+    m.dirty = true
+    m.blink = true
+    m.blink_at = m.now + BLINK_NS
+    let main = (mods & 1u32) != 0u32
+    let shift = (mods & 2u32) != 0u32
+    let word = if m.mac { (mods & 4u32) != 0u32 } else { main }
+    if key == KEY_ESC { m.leave_field(id); return true }
+    if key == KEY_ENTER {
+        if id == .Commit && !main { m.type_text("\n") } else { m.enter_field(id, shift) }
+        return true
+    }
+    if id == .Quick && (key == KEY_UP || key == KEY_DOWN) { m.move_quick(key == KEY_DOWN); return true }
+    if key == KEY_TAB { if id == .Find || id == .Replace { m.focus_field(if id == .Find { .Replace } else { .Find }) }; return true }
+    let b = id.ix()
+    let move_to = match key {
+        KEY_LEFT => Option<code.Move>.Some(if m.mac && main { code.Move.LineStart } else if word { .WordLeft } else { .Left }),
+        KEY_RIGHT => Option<code.Move>.Some(if m.mac && main { code.Move.LineEnd } else if word { .WordRight } else { .Right }),
+        KEY_HOME => Option<code.Move>.Some(code.Move.LineStart),
+        KEY_END => Option<code.Move>.Some(code.Move.LineEnd),
+        KEY_UP => Option<code.Move>.Some(if field_look(id).multi { code.Move.Up } else { .LineStart }),
+        KEY_DOWN => Option<code.Move>.Some(if field_look(id).multi { code.Move.Down } else { .LineEnd }),
+        _ => Option<code.Move>.None,
+    }
+    if move_to is .Some(to) { code.move_caret(mut m.fields[b].buf, to, shift); return true }
+    let k = if key >= 65i32 && key <= 90i32 { key + 32i32 } else { key }
+    if key == KEY_BACK {
+        if word { code.delete_word_back(mut m.fields[b].buf) } else if m.fields[b].buf.main().is_empty() { code.move_caret(mut m.fields[b].buf, .Left, true); swap_sel(mut m.fields[b].buf, "") } else { swap_sel(mut m.fields[b].buf, "") }
+        m.field_changed(id)
+        return true
+    }
+    if key == KEY_DELETE {
+        if m.fields[b].buf.main().is_empty() { code.move_caret(mut m.fields[b].buf, if word { .WordRight } else { .Right }, true) }
+        swap_sel(mut m.fields[b].buf, "")
+        m.field_changed(id)
+        return true
+    }
+    if !main { return false }
+    match k {
+        97 => code.select_all(mut m.fields[b].buf),
+        99 => if !m.fields[b].buf.main().is_empty() { m.out.push(.Clip(m.fields[b].buf.selected_text())) },
+        120 => if !m.fields[b].buf.main().is_empty() { m.out.push(.Clip(m.fields[b].buf.selected_text())); swap_sel(mut m.fields[b].buf, ""); m.field_changed(id) },
+        118 => m.out.push(.Paste),
+        122 => { let _ = if shift { m.fields[b].buf.redo() } else { m.fields[b].buf.undo() }; m.field_changed(id) }
+        121 => { let _ = m.fields[b].buf.redo(); m.field_changed(id) }
+        _ => return false,
+    }
+    true
+}
+
+/// Enter in a one-line box.
+fn App.enter_field(mut m: App, id: FieldId, shift: bool) {
+    match id {
+        .Pin => {
+            let cmd = m.fields[id.ix()].text().trim().clone()
+            let pane = m.pin_for
+            m.pin_for = 0u32
+            if !cmd.is_empty() { m.apply(.PinPane { id: pane, command: cmd }) }
+            m.focus_home()
+        }
+        .Commit => m.commit(),
+        .Prompt => m.submit_prompt(),
+        .Quick => m.pick_quick(m.quick.at),
+        .Branch => m.create_branch(),
+        .NewEntry => m.submit_entry(),
+        .Find => m.find_step(shift),
+        .Replace => m.replace_step(),
+        .Search | .Filter => {}
+    }
+}
+
+fn App.leave_field(mut m: App, id: FieldId) {
+    match id {
+        .Pin => m.pin_for = 0u32,
+        .Prompt | .Quick => { m.close_top(); return }
+        .Filter | .Branch => m.close_graph_field(id),
+        .NewEntry => m.cancel_entry(),
+        .Find | .Replace => m.close_find(),
+        .Search | .Commit => {}
+    }
+    m.focus_home()
+}
+
+/// How each text box looks.
+pub fn field_look(id: FieldId) -> FieldLook {
+    match id {
+        .Pin => FieldLook { ink: ink(INK, 10.5, .Mono), bg: CANVAS, edge: 0x2B2B2B, focus: 0x2B2B2B, hint: MUTED, radius: 4.0, pad: 5.0, line: 15.0 },
+        .Quick => FieldLook { ink: ink(INK, 13.0, .Mono), bg: RAIL, edge: RAIL, focus: RAIL, hint: MUTED, radius: 0.0, pad: 14.0 },
+        .Prompt => FieldLook { ink: ink(0xCCCCCC, 13.0), bg: 0x313131, edge: 0x0078D4 },
+        .Commit => FieldLook { ink: ink(0xCCCCCC, 13.0), multi: true },
+        _ => FieldLook { ink: ink(0xCCCCCC, 12.0) },
+    }
+}

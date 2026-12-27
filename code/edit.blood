@@ -1,0 +1,1704 @@
+namespace code
+
+@derive(Copy, Eq)
+pub enum Move {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    LineStart,
+    LineEnd,
+    Up,
+    Down,
+    PageUp { lines: u32 },
+    PageDown { lines: u32 },
+    DocStart,
+    DocEnd,
+    MatchingBracket,
+}
+
+priv fn is_word_char(c: std.text.Char) -> bool {
+    c == 95u32 || std.text.is_alphanumeric(c)
+}
+
+/// Character class for word movement: 0 = whitespace, 1 = word, 2 = punctuation.
+priv fn char_class(c: std.text.Char) -> u8 {
+    if std.text.is_whitespace(c) { return 0u8 }
+    if is_word_char(c) { return 1u8 }
+    2u8
+}
+
+priv fn first_non_space_col(line: str) -> u32 {
+    let bytes: [u8] = line
+    let i: u64 = 0u64
+    while i < bytes.len && (bytes[i] == 32u8 || bytes[i] == 9u8) {
+        i += 1u64
+    }
+    i.to_u32()
+}
+
+priv fn is_blank_line(line: str) -> bool {
+    first_non_space_col(line).to_u64() == line.len()
+}
+
+priv fn pos_left(b: Buffer, p: Pos) -> Pos {
+    if p.col > 0u32 {
+        let ln: view str = b.line(p.line)
+        let col: u64 = std.text.prev_grapheme(ln, p.col.to_u64())
+        return Pos { line: p.line, col: col.to_u32() }
+    }
+    if p.line > 0u32 {
+        let prev_line: u32 = p.line - 1u32
+        return Pos { line: prev_line, col: b.line(prev_line).len().to_u32() }
+    }
+    p
+}
+
+priv fn pos_right(b: Buffer, p: Pos) -> Pos {
+    let ln: view str = b.line(p.line)
+    if p.col.to_u64() < ln.len() {
+        let col: u64 = std.text.next_grapheme(ln, p.col.to_u64())
+        return Pos { line: p.line, col: col.to_u32() }
+    }
+    if p.line + 1u32 < b.line_count() {
+        return Pos { line: p.line + 1u32, col: 0u32 }
+    }
+    p
+}
+
+priv fn pos_word_left(b: Buffer, p: Pos) -> Pos {
+    if p.col == 0u32 {
+        if p.line > 0u32 {
+            let prev: u32 = p.line - 1u32
+            return Pos { line: prev, col: b.line(prev).len().to_u32() }
+        }
+        return p
+    }
+    let ln: view str = b.line(p.line)
+    let pos: u64 = p.col.to_u64()
+    // Skip trailing whitespace before the caret.
+    while pos > 0u64 {
+        let prev: u64 = std.text.prev_grapheme(ln, pos)
+        let dec: std.text.Decoded = std.text.decode_char(ln, prev)
+        if char_class(dec.c) != 0u8 { break }
+        pos = prev
+    }
+    if pos == 0u64 {
+        return Pos { line: p.line, col: 0u32 }
+    }
+    let first_prev: u64 = std.text.prev_grapheme(ln, pos)
+    let cls: u8 = char_class(std.text.decode_char(ln, first_prev).c)
+    pos = first_prev
+    while pos > 0u64 {
+        let prev: u64 = std.text.prev_grapheme(ln, pos)
+        let dec: std.text.Decoded = std.text.decode_char(ln, prev)
+        if char_class(dec.c) != cls { break }
+        pos = prev
+    }
+    Pos { line: p.line, col: pos.to_u32() }
+}
+
+priv fn pos_word_right(b: Buffer, p: Pos) -> Pos {
+    let ln: view str = b.line(p.line)
+    let n: u64 = ln.len()
+    let pos: u64 = p.col.to_u64()
+    if pos >= n {
+        if p.line + 1u32 < b.line_count() {
+            return Pos { line: p.line + 1u32, col: 0u32 }
+        }
+        return p
+    }
+    // Skip leading whitespace after the caret.
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(ln, pos)
+        if char_class(dec.c) != 0u8 { break }
+        pos = std.text.next_grapheme(ln, pos)
+    }
+    if pos >= n {
+        return Pos { line: p.line, col: n.to_u32() }
+    }
+    let cls: u8 = char_class(std.text.decode_char(ln, pos).c)
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(ln, pos)
+        if char_class(dec.c) != cls { break }
+        pos = std.text.next_grapheme(ln, pos)
+    }
+    Pos { line: p.line, col: pos.to_u32() }
+}
+
+priv fn bracket_match_byte(ch: u8) -> u8 {
+    match ch {
+        40u8 => 41u8,   // ( -> )
+        91u8 => 93u8,   // [ -> ]
+        123u8 => 125u8, // { -> }
+        41u8 => 40u8,   // ) -> (
+        93u8 => 91u8,   // ] -> [
+        125u8 => 123u8, // } -> {
+        _ => 0u8,
+    }
+}
+
+priv fn is_open_bracket(ch: u8) -> bool {
+    ch == 40u8 || ch == 91u8 || ch == 123u8
+}
+
+priv fn is_close_bracket(ch: u8) -> bool {
+    ch == 41u8 || ch == 93u8 || ch == 125u8
+}
+
+priv fn find_matching_bracket_at(b: Buffer, p: Pos) -> Option<(Pos, Pos)> {
+    let ln: view str = b.line(p.line)
+    let lb: [u8] = ln
+    let start_pos: Pos = p
+    let ch: u8 = 0u8
+    if p.col.to_u64() < lb.len && bracket_match_byte(lb[p.col.to_u64()]) != 0u8 {
+        ch = lb[p.col.to_u64()]
+    } else if p.col > 0u32 && bracket_match_byte(lb[p.col.to_u64() - 1u64]) != 0u8 {
+        start_pos = Pos { line: p.line, col: p.col - 1u32 }
+        ch = lb[start_pos.col.to_u64()]
+    } else {
+        return .None
+    }
+
+    let limit: u64 = 10_000u64
+    let scanned: u64 = 0u64
+    let stack: Vec<u8> = [ch]
+
+    if is_open_bracket(ch) {
+        let li: u32 = start_pos.line
+        let ci: u64 = start_pos.col.to_u64() + 1u64
+        let lc: u32 = b.line_count()
+        while li < lc && scanned < limit {
+            let cur_ln: view str = b.line(li)
+            let bytes: [u8] = cur_ln
+            while ci < bytes.len && scanned < limit {
+                let c: u8 = bytes[ci]
+                scanned += 1u64
+                if is_open_bracket(c) {
+                    if stack.len() >= 256u64 { return .None }
+                    stack.push(c)
+                } else if is_close_bracket(c) {
+                    let .Some(top) = stack.try_pop() else { return .None }
+                    if bracket_match_byte(top) != c { return .None }
+                    if stack.is_empty() {
+                        return .Some((start_pos, Pos { line: li, col: ci.to_u32() }))
+                    }
+                }
+                ci += 1u64
+            }
+            li += 1u32
+            ci = 0u64
+            scanned += 1u64
+        }
+        return .None
+    }
+
+    // Close bracket: scan backward.
+    let li: u32 = start_pos.line
+    let has_ci: bool = start_pos.col > 0u32
+    let ci: u64 = if has_ci { start_pos.col.to_u64() - 1u64 } else { 0u64 }
+    while scanned < limit {
+        if has_ci {
+            let cur_ln: view str = b.line(li)
+            let bytes: [u8] = cur_ln
+            while scanned < limit {
+                let c: u8 = bytes[ci]
+                scanned += 1u64
+                if is_close_bracket(c) {
+                    if stack.len() >= 256u64 { return .None }
+                    stack.push(c)
+                } else if is_open_bracket(c) {
+                    let .Some(top) = stack.try_pop() else { return .None }
+                    if bracket_match_byte(top) != c { return .None }
+                    if stack.is_empty() {
+                        return .Some((Pos { line: li, col: ci.to_u32() }, start_pos))
+                    }
+                }
+                if ci == 0u64 { break }
+                ci -= 1u64
+            }
+        }
+        if li == 0u32 { break }
+        li -= 1u32
+        scanned += 1u64
+        let prev_len: u64 = b.line(li).len()
+        if prev_len > 0u64 {
+            has_ci = true
+            ci = prev_len - 1u64
+        } else {
+            has_ci = false
+        }
+    }
+    .None
+}
+
+pub fn matching_brackets(b: Buffer) -> Option<(Pos, Pos)> {
+    find_matching_bracket_at(b, b.main().head)
+}
+
+pub fn move_caret(mut b: Buffer, m: Move, extend: bool) {
+    let is_vertical: bool = m is .Up | .Down | .PageUp { .. } | .PageDown { .. }
+    if is_vertical {
+        if !b.has_goal || b.goal_cols.len() != b.sels.len() {
+            b.goal_cols.clear()
+            for s in b.sels {
+                b.goal_cols.push(s.head.col)
+            }
+            b.has_goal = true
+        }
+    } else {
+        buf_clear_goal(mut b)
+    }
+
+    let lc: u32 = b.line_count()
+    let last_line: u32 = lc - 1u32
+    let i: u64 = 0u64
+    while i < b.sels.len() {
+        let s: Sel = b.sels[i]
+        let next_head: Pos = match m {
+            .Left => {
+                if !extend && !s.is_empty() { s.lo() } else { pos_left(b, s.head) }
+            },
+            .Right => {
+                if !extend && !s.is_empty() { s.hi() } else { pos_right(b, s.head) }
+            },
+            .WordLeft => pos_word_left(b, s.head),
+            .WordRight => pos_word_right(b, s.head),
+            .LineStart => {
+                let first_col: u32 = first_non_space_col(b.line(s.head.line))
+                let col: u32 = if s.head.col == first_col && first_col > 0u32 { 0u32 } else { first_col }
+                Pos { line: s.head.line, col }
+            },
+            .LineEnd => Pos { line: s.head.line, col: b.line(s.head.line).len().to_u32() },
+            .Up => {
+                let goal: u32 = b.goal_cols[i]
+                if s.head.line > 0u32 {
+                    b.clamp(Pos { line: s.head.line - 1u32, col: goal })
+                } else {
+                    Pos { line: 0u32, col: 0u32 }
+                }
+            },
+            .Down => {
+                let goal: u32 = b.goal_cols[i]
+                if s.head.line < last_line {
+                    b.clamp(Pos { line: s.head.line + 1u32, col: goal })
+                } else {
+                    Pos { line: last_line, col: b.line(last_line).len().to_u32() }
+                }
+            },
+            .PageUp { lines } => {
+                let goal: u32 = b.goal_cols[i]
+                let tgt: u32 = if s.head.line >= lines { s.head.line - lines } else { 0u32 }
+                b.clamp(Pos { line: tgt, col: goal })
+            },
+            .PageDown { lines } => {
+                let goal: u32 = b.goal_cols[i]
+                let tgt: u32 = if s.head.line + lines <= last_line { s.head.line + lines } else { last_line }
+                b.clamp(Pos { line: tgt, col: goal })
+            },
+            .DocStart => Pos { line: 0u32, col: 0u32 },
+            .DocEnd => Pos { line: last_line, col: b.line(last_line).len().to_u32() },
+            .MatchingBracket => {
+                match find_matching_bracket_at(b, s.head) {
+                    .Some((open_p, close_p)) => {
+                        let at_open: bool = s.head == open_p
+                            || (s.head.line == open_p.line && s.head.col == open_p.col + 1u32)
+                        if at_open { close_p } else { open_p }
+                    },
+                    .None => s.head,
+                }
+            },
+        }
+        let next_sel: Sel = if extend {
+            Sel { anchor: s.anchor, head: next_head }
+        } else {
+            Sel { anchor: next_head, head: next_head }
+        }
+        b.sels[i] = next_sel
+        i += 1u64
+    }
+
+    let prev_count: u64 = b.sels.len()
+    buf_normalize_sels(mut b)
+    if is_vertical && b.sels.len() != prev_count {
+        buf_clear_goal(mut b)
+    }
+    buf_break_group(mut b)
+}
+
+/// Detect indentation unit from the buffer ("\t" or N spaces; defaults to 2 spaces).
+priv fn detect_indent(b: Buffer) -> str {
+    let lc: u32 = b.line_count()
+    let scan_limit: u32 = if lc < 300u32 { lc } else { 300u32 }
+    let tab_lines: u32 = 0u32
+    let space_lines: u32 = 0u32
+    let votes2: u32 = 0u32
+    let votes4: u32 = 0u32
+    let votes3: u32 = 0u32
+    let votes8: u32 = 0u32
+    let prev_spaces: u32 = 0u32
+
+    let i: u32 = 0u32
+    while i < scan_limit {
+        let ln: view str = b.line(i)
+        let bytes: [u8] = ln
+        if bytes.len > 0u64 && !is_blank_line(ln) {
+            if bytes[0u64] == 9u8 {
+                tab_lines += 1u32
+                prev_spaces = 0u32
+            } else if bytes[0u64] == 32u8 {
+                let sp: u32 = 0u32
+                while sp.to_u64() < bytes.len && bytes[sp.to_u64()] == 32u8 {
+                    sp += 1u32
+                }
+                if sp >= 2u32 {
+                    space_lines += 1u32
+                    let diff: u32 = if sp > prev_spaces { sp - prev_spaces } else { prev_spaces - sp }
+                    let sample: u32 = if diff >= 2u32 && diff <= 8u32 { diff } else { sp }
+                    if sample == 2u32 { votes2 += 1u32 }
+                    else if sample == 4u32 { votes4 += 1u32 }
+                    else if sample == 3u32 { votes3 += 1u32 }
+                    else if sample == 8u32 { votes8 += 1u32 }
+                    else if sample % 4u32 == 0u32 { votes4 += 1u32 }
+                    else if sample % 2u32 == 0u32 { votes2 += 1u32 }
+                }
+                prev_spaces = sp
+            } else {
+                prev_spaces = 0u32
+            }
+        }
+        i += 1u32
+    }
+
+    if tab_lines > space_lines && tab_lines > 0u32 {
+        return "\t"
+    }
+    if votes4 > votes2 && votes4 >= votes3 && votes4 >= votes8 {
+        return "    "
+    }
+    if votes3 > votes2 && votes3 > votes4 && votes3 >= votes8 {
+        return "   "
+    }
+    if votes8 > votes2 && votes8 > votes4 && votes8 > votes3 {
+        return "        "
+    }
+    "  "
+}
+
+priv fn auto_close_pair(ch: u8) -> u8 {
+    match ch {
+        40u8 => 41u8,   // ( -> )
+        91u8 => 93u8,   // [ -> ]
+        123u8 => 125u8, // { -> }
+        34u8 => 34u8,   // " -> "
+        39u8 => 39u8,   // ' -> '
+        96u8 => 96u8,   // ` -> `
+        _ => 0u8,
+    }
+}
+
+priv fn is_auto_closer(ch: u8) -> bool {
+    ch == 41u8 || ch == 93u8 || ch == 125u8 || ch == 34u8 || ch == 39u8 || ch == 96u8
+}
+
+priv fn is_quote_byte(ch: u8) -> bool {
+    ch == 34u8 || ch == 39u8 || ch == 96u8
+}
+
+/// Whether the byte immediately after the caret allows auto-closing an opener.
+priv fn can_autoclose_before(ln: str, col: u64) -> bool {
+    let bytes: [u8] = ln
+    if col >= bytes.len { return true }
+    let next_b: u8 = bytes[col]
+    next_b == 32u8 || next_b == 9u8
+        || next_b == 41u8 || next_b == 93u8 || next_b == 125u8
+        || next_b == 44u8 || next_b == 59u8 || next_b == 58u8
+        || next_b == 46u8 || next_b == 62u8
+}
+
+/// Whether the byte before the caret allows auto-closing a quote (avoid closing inside words like don't).
+priv fn can_autoclose_quote_after(ln: str, col: u64, quote: u8) -> bool {
+    if col == 0u64 { return true }
+    let prev_pos: u64 = std.text.prev_grapheme(ln, col)
+    let dec: std.text.Decoded = std.text.decode_char(ln, prev_pos)
+    if dec.c == quote.to_u32() { return false }
+    if is_word_char(dec.c) { return false }
+    true
+}
+
+priv fn shift_trailing_sels(mut sels: Vec<Sel>, start_idx: u64, from: Pos, to_old: Pos, to_new: Pos) {
+    let j: u64 = start_idx
+    while j < sels.len() {
+        let s: Sel = sels[j]
+        sels[j] = Sel {
+            anchor: shift_pos(s.anchor, from, to_old, to_new),
+            head: shift_pos(s.head, from, to_old, to_new),
+        }
+        j += 1u64
+    }
+}
+
+pub fn insert(mut b: Buffer, text: str, now_ms: u64) {
+    if text.is_empty() { return }
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let edits: Vec<RawEdit> = []
+
+    let single_byte: bool = text.len() == 1u64
+    let ch: u8 = if single_byte { text.byte(0u64) } else { 0u8 }
+    let is_newline_in_text: bool = text.contains("\n") || text.contains("\r")
+
+    // Multi-cursor line-distributed paste when line count matches selection count.
+    let paste_lines: Vec<str> = if !single_byte && b.sels.len() > 1u64 && is_newline_in_text {
+        let parts: Vec<str> = split_lf_lines(text)
+        if parts.len() == b.sels.len() { parts } else { [] }
+    } else {
+        []
+    }
+
+    let k: u64 = b.sels.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s: Sel = b.sels[k]
+        let lo: Pos = s.lo()
+        let hi: Pos = s.hi()
+
+        if !paste_lines.is_empty() {
+            let chunk: view str = paste_lines[k]
+            let end_p: Pos = buf_exec_edit(mut b, lo, hi, chunk, mut edits)
+            new_sels[k] = Sel { anchor: end_p, head: end_p }
+            shift_trailing_sels(mut new_sels, k + 1u64, lo, hi, end_p)
+            continue
+        }
+
+        if single_byte {
+            let closer: u8 = auto_close_pair(ch)
+            // Wrap non-empty selection with opener + closer.
+            if !s.is_empty() && closer != 0u8 {
+                let selected: str = buf_slice_text(b, lo, hi)
+                let wrapped: str = std.text.with_capacity(selected.len() + 2u64)
+                wrapped.push_byte(ch)
+                wrapped.push(selected)
+                wrapped.push_byte(closer)
+                let end_p: Pos = buf_exec_edit(mut b, lo, hi, wrapped, mut edits)
+                let inner_start: Pos = Pos { line: lo.line, col: lo.col + 1u32 }
+                let inner_end: Pos = Pos { line: end_p.line, col: end_p.col - 1u32 }
+                new_sels[k] = if s.anchor <= s.head {
+                    Sel { anchor: inner_start, head: inner_end }
+                } else {
+                    Sel { anchor: inner_end, head: inner_start }
+                }
+                shift_trailing_sels(mut new_sels, k + 1u64, lo, hi, end_p)
+                continue
+            }
+
+            // Type over matching closer on an empty selection.
+            if s.is_empty() && is_auto_closer(ch) {
+                let ln: view str = b.line(lo.line)
+                let bytes: [u8] = ln
+                if lo.col.to_u64() < bytes.len && bytes[lo.col.to_u64()] == ch {
+                    let next_p: Pos = Pos { line: lo.line, col: lo.col + 1u32 }
+                    new_sels[k] = Sel { anchor: next_p, head: next_p }
+                    continue
+                }
+            }
+
+            // Auto-close opener on an empty selection.
+            if s.is_empty() && closer != 0u8 {
+                let ln: view str = b.line(lo.line)
+                let allow_after: bool = can_autoclose_before(ln, lo.col.to_u64())
+                let allow_before: bool = if is_quote_byte(ch) {
+                    can_autoclose_quote_after(ln, lo.col.to_u64(), ch)
+                } else {
+                    true
+                }
+                if allow_after && allow_before {
+                    let pair: str = std.text.with_capacity(2u64)
+                    pair.push_byte(ch)
+                    pair.push_byte(closer)
+                    let end_p: Pos = buf_exec_edit(mut b, lo, hi, pair, mut edits)
+                    let mid: Pos = Pos { line: lo.line, col: lo.col + 1u32 }
+                    new_sels[k] = Sel { anchor: mid, head: mid }
+                    shift_trailing_sels(mut new_sels, k + 1u64, lo, hi, end_p)
+                    continue
+                }
+            }
+        }
+
+        let end_p: Pos = buf_exec_edit(mut b, lo, hi, text, mut edits)
+        new_sels[k] = Sel { anchor: end_p, head: end_p }
+        shift_trailing_sels(mut new_sels, k + 1u64, lo, hi, end_p)
+    }
+
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    let grp: EditGroup = if single_byte && !is_newline_in_text { .Insert } else { .None }
+    if edits.is_empty() {
+        buf_break_group(mut b)
+    } else {
+        buf_push_undo(mut b, move edits, move before_sels, before_main, grp, now_ms)
+    }
+}
+
+priv fn last_non_ws_byte(s: str, limit: u64) -> u8 {
+    let bytes: [u8] = s
+    let i: u64 = if limit < bytes.len { limit } else { bytes.len }
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] != 32u8 && bytes[i] != 9u8 {
+            return bytes[i]
+        }
+    }
+    0u8
+}
+
+priv fn first_non_ws_byte_from(s: str, from: u64) -> u8 {
+    let bytes: [u8] = s
+    let i: u64 = from
+    while i < bytes.len {
+        if bytes[i] != 32u8 && bytes[i] != 9u8 {
+            return bytes[i]
+        }
+        i += 1u64
+    }
+    0u8
+}
+
+pub fn newline(mut b: Buffer, now_ms: u64) {
+    let unit: str = detect_indent(b)
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let edits: Vec<RawEdit> = []
+
+    let k: u64 = b.sels.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s: Sel = b.sels[k]
+        let lo: Pos = s.lo()
+        let hi: Pos = s.hi()
+
+        let lo_ln: view str = b.line(lo.line)
+        let indent_end: u64 = first_non_space_col(lo_ln).to_u64()
+        let capped_indent: u64 = if indent_end < lo.col.to_u64() { indent_end } else { lo.col.to_u64() }
+        let base_indent: str = lo_ln[0u64..capped_indent].clone()
+
+        let prev_non_ws: u8 = last_non_ws_byte(lo_ln, lo.col.to_u64())
+        let hi_ln: view str = b.line(hi.line)
+        let next_non_ws: u8 = first_non_ws_byte_from(hi_ln, hi.col.to_u64())
+
+        let is_opener: bool = prev_non_ws == 123u8 || prev_non_ws == 91u8 || prev_non_ws == 40u8
+        let is_colon: bool = prev_non_ws == 58u8
+        let splits_pair: bool = is_opener && bracket_match_byte(prev_non_ws) == next_non_ws
+
+        if splits_pair {
+            let ins: str = std.text.with_capacity(2u64 + base_indent.len() * 2u64 + unit.len())
+            ins.push_byte(10u8)
+            ins.push(base_indent)
+            ins.push(unit)
+            ins.push_byte(10u8)
+            ins.push(base_indent)
+            let end_p: Pos = buf_exec_edit(mut b, lo, hi, ins, mut edits)
+            let caret: Pos = Pos {
+                line: lo.line + 1u32,
+                col: (base_indent.len() + unit.len()).to_u32(),
+            }
+            new_sels[k] = Sel { anchor: caret, head: caret }
+            shift_trailing_sels(mut new_sels, k + 1u64, lo, hi, end_p)
+        } else {
+            let add_level: bool = is_opener || is_colon
+            let ins: str = std.text.with_capacity(1u64 + base_indent.len() + unit.len())
+            ins.push_byte(10u8)
+            ins.push(base_indent)
+            if add_level { ins.push(unit) }
+            let end_p: Pos = buf_exec_edit(mut b, lo, hi, ins, mut edits)
+            new_sels[k] = Sel { anchor: end_p, head: end_p }
+            shift_trailing_sels(mut new_sels, k + 1u64, lo, hi, end_p)
+        }
+    }
+
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, now_ms)
+}
+
+priv fn is_empty_autoclose_pair(a: u8, c: u8) -> bool {
+    let want: u8 = auto_close_pair(a)
+    want != 0u8 && want == c
+}
+
+pub fn delete_back(mut b: Buffer, now_ms: u64) {
+    let unit: str = detect_indent(b)
+    let unit_spaces: u64 = if unit.len() >= 2u64 && unit.byte(0u64) == 32u8 { unit.len() } else { 0u64 }
+
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let edits: Vec<RawEdit> = []
+
+    let k: u64 = b.sels.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s: Sel = b.sels[k]
+        let del_from: Pos = s.lo()
+        let del_to: Pos = s.hi()
+
+        if s.is_empty() {
+            let p: Pos = s.head
+            let ln: view str = b.line(p.line)
+            let bytes: [u8] = ln
+            let col: u64 = p.col.to_u64()
+            if col > 0u64 && col < bytes.len && is_empty_autoclose_pair(bytes[col - 1u64], bytes[col]) {
+                del_from = Pos { line: p.line, col: p.col - 1u32 }
+                del_to = Pos { line: p.line, col: p.col + 1u32 }
+            } else if unit_spaces >= 2u64 && col > 0u64 && first_non_space_col(ln).to_u64() >= col {
+                // Only spaces before caret: outdent to previous indent stop.
+                let all_spaces: bool = true
+                let si: u64 = 0u64
+                while si < col {
+                    if bytes[si] != 32u8 { all_spaces = false; break }
+                    si += 1u64
+                }
+                if all_spaces {
+                    let rem: u64 = col % unit_spaces
+                    let drop: u64 = if rem == 0u64 { unit_spaces } else { rem }
+                    del_from = Pos { line: p.line, col: (col - drop).to_u32() }
+                    del_to = p
+                } else {
+                    del_from = pos_left(b, p)
+                    del_to = p
+                }
+            } else {
+                del_from = pos_left(b, p)
+                del_to = p
+            }
+        }
+
+        if del_from != del_to {
+            let end_p: Pos = buf_exec_edit(mut b, del_from, del_to, "", mut edits)
+            new_sels[k] = Sel { anchor: end_p, head: end_p }
+            shift_trailing_sels(mut new_sels, k + 1u64, del_from, del_to, end_p)
+        }
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .Delete, now_ms)
+}
+
+pub fn delete_forward(mut b: Buffer, now_ms: u64) {
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let edits: Vec<RawEdit> = []
+
+    let k: u64 = b.sels.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s: Sel = b.sels[k]
+        let del_from: Pos = s.lo()
+        let del_to: Pos = if s.is_empty() { pos_right(b, s.head) } else { s.hi() }
+        if del_from != del_to {
+            let end_p: Pos = buf_exec_edit(mut b, del_from, del_to, "", mut edits)
+            new_sels[k] = Sel { anchor: end_p, head: end_p }
+            shift_trailing_sels(mut new_sels, k + 1u64, del_from, del_to, end_p)
+        }
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .Delete, now_ms)
+}
+
+pub fn delete_word_back(mut b: Buffer) {
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let edits: Vec<RawEdit> = []
+
+    let k: u64 = b.sels.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s: Sel = b.sels[k]
+        let del_from: Pos = if s.is_empty() { pos_word_left(b, s.head) } else { s.lo() }
+        let del_to: Pos = s.hi()
+        if del_from != del_to {
+            let end_p: Pos = buf_exec_edit(mut b, del_from, del_to, "", mut edits)
+            new_sels[k] = Sel { anchor: end_p, head: end_p }
+            shift_trailing_sels(mut new_sels, k + 1u64, del_from, del_to, end_p)
+        }
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}
+
+pub fn delete_word_forward(mut b: Buffer) {
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let edits: Vec<RawEdit> = []
+
+    let k: u64 = b.sels.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s: Sel = b.sels[k]
+        let del_from: Pos = s.lo()
+        let del_to: Pos = if s.is_empty() { pos_word_right(b, s.head) } else { s.hi() }
+        if del_from != del_to {
+            let end_p: Pos = buf_exec_edit(mut b, del_from, del_to, "", mut edits)
+            new_sels[k] = Sel { anchor: end_p, head: end_p }
+            shift_trailing_sels(mut new_sels, k + 1u64, del_from, del_to, end_p)
+        }
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}
+
+/// Collect sorted, merged inclusive `(start_line, end_line)` blocks covered by `b.sels`.
+priv fn covered_line_ranges(b: Buffer) -> Vec<(u32, u32)> {
+    let ranges: Vec<(u32, u32)> = []
+    for s in b.sels {
+        let lo: Pos = s.lo()
+        let hi: Pos = s.hi()
+        let end_line: u32 = if !s.is_empty() && hi.line > lo.line && hi.col == 0u32 {
+            hi.line - 1u32
+        } else {
+            hi.line
+        }
+        if ranges.is_empty() {
+            ranges.push((lo.line, end_line))
+        } else {
+            let last_i: u64 = ranges.len() - 1u64
+            let prev: (u32, u32) = ranges[last_i]
+            if lo.line <= prev.1 + 1u32 {
+                let hi_l: u32 = if end_line > prev.1 { end_line } else { prev.1 }
+                ranges[last_i] = (prev.0, hi_l)
+            } else {
+                ranges.push((lo.line, end_line))
+            }
+        }
+    }
+    ranges
+}
+
+pub fn delete_line(mut b: Buffer) {
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let ranges: Vec<(u32, u32)> = covered_line_ranges(b)
+    let edits: Vec<RawEdit> = []
+    let new_sels: Vec<Sel> = []
+
+    // Delete blocks bottom-to-top so line numbers above stay stable.
+    let ri: u64 = ranges.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let (a, z) = ranges[ri]
+        let lc: u32 = b.line_count()
+        let del_from: Pos = Pos { line: a, col: 0u32 }
+        let del_to: Pos = if z + 1u32 < lc {
+            Pos { line: z + 1u32, col: 0u32 }
+        } else if a > 0u32 {
+            del_from = Pos { line: a - 1u32, col: b.line(a - 1u32).len().to_u32() }
+            Pos { line: z, col: b.line(z).len().to_u32() }
+        } else {
+            Pos { line: z, col: b.line(z).len().to_u32() }
+        }
+        let end_p: Pos = buf_exec_edit(mut b, del_from, del_to, "", mut edits)
+        let caret_line: u32 = if end_p.line < b.line_count() { end_p.line } else { b.line_count() - 1u32 }
+        let caret: Pos = Pos { line: caret_line, col: 0u32 }
+        new_sels.push(Sel { anchor: caret, head: caret })
+    }
+
+    if edits.is_empty() { return }
+    new_sels.reverse()
+    b.sels = move new_sels
+    b.main_idx = b.sels.len() - 1u64
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}
+
+pub fn indent(mut b: Buffer) {
+    let unit: str = detect_indent(b)
+    let unit_len: u32 = unit.len().to_u32()
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let ranges: Vec<(u32, u32)> = covered_line_ranges(b)
+    let edits: Vec<RawEdit> = []
+
+    for r in ranges {
+        let li: u32 = r.0
+        while li <= r.1 {
+            let p: Pos = Pos { line: li, col: 0u32 }
+            let _ = buf_exec_edit(mut b, p, p, unit, mut edits)
+            let si: u64 = 0u64
+            while si < new_sels.len() {
+                let s: Sel = new_sels[si]
+                let a: Pos = if s.anchor.line == li { Pos { line: li, col: s.anchor.col + unit_len } } else { s.anchor }
+                let h: Pos = if s.head.line == li { Pos { line: li, col: s.head.col + unit_len } } else { s.head }
+                new_sels[si] = Sel { anchor: a, head: h }
+                si += 1u64
+            }
+            li += 1u32
+        }
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}
+
+pub fn dedent(mut b: Buffer) {
+    let unit: str = detect_indent(b)
+    let max_spaces: u64 = if unit.byte(0u64) == 9u8 { 2u64 } else { unit.len() }
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let ranges: Vec<(u32, u32)> = covered_line_ranges(b)
+    let edits: Vec<RawEdit> = []
+
+    for r in ranges {
+        let li: u32 = r.0
+        while li <= r.1 {
+            let ln: view str = b.line(li)
+            let bytes: [u8] = ln
+            let drop: u64 = 0u64
+            if bytes.len > 0u64 {
+                if bytes[0u64] == 9u8 {
+                    drop = 1u64
+                } else {
+                    while drop < bytes.len && drop < max_spaces && bytes[drop] == 32u8 {
+                        drop += 1u64
+                    }
+                }
+            }
+            if drop > 0u64 {
+                let d32: u32 = drop.to_u32()
+                let _ = buf_exec_edit(mut b, Pos { line: li, col: 0u32 }, Pos { line: li, col: d32 }, "", mut edits)
+                let si: u64 = 0u64
+                while si < new_sels.len() {
+                    let s: Sel = new_sels[si]
+                    let a: Pos = if s.anchor.line == li {
+                        Pos { line: li, col: if s.anchor.col > d32 { s.anchor.col - d32 } else { 0u32 } }
+                    } else { s.anchor }
+                    let h: Pos = if s.head.line == li {
+                        Pos { line: li, col: if s.head.col > d32 { s.head.col - d32 } else { 0u32 } }
+                    } else { s.head }
+                    new_sels[si] = Sel { anchor: a, head: h }
+                    si += 1u64
+                }
+            }
+            li += 1u32
+        }
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}
+
+/// Extract lowercase file extension (without dot) or lowercase basename if no extension.
+priv fn path_ext_lower(path: str) -> str {
+    let bytes: [u8] = path
+    let n: u64 = bytes.len
+    let slash: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == 47u8 || bytes[i] == 92u8 {
+            slash = i
+            break
+        }
+    }
+    let base_start: u64 = if slash < n { slash + 1u64 } else { 0u64 }
+    let dot: u64 = n
+    let j: u64 = n
+    while j > base_start {
+        j -= 1u64
+        if bytes[j] == 46u8 {
+            dot = j
+            break
+        }
+    }
+    if dot < n && dot > base_start {
+        let ext_s: str = path[(dot + 1u64)..n].clone()
+        return std.text.ascii_lower_str(ext_s)
+    }
+    let base_s: str = path[base_start..n].clone()
+    std.text.ascii_lower_str(base_s)
+}
+
+/// Returns `(prefix, suffix)` for toggling comments on `path`. Empty suffix means line comment.
+priv fn comment_delims(path: str) -> (str, str) {
+    let ext: str = path_ext_lower(path)
+    if ext == "py" || ext == "py3" || ext == "sh" || ext == "bash" || ext == "zsh"
+        || ext == "ksh" || ext == "fish" || ext == "rb" || ext == "yml" || ext == "yaml"
+        || ext == "toml" || ext == "ps1" || ext == "psm1" || ext == "psd1" || ext == "r"
+        || ext == "pl" || ext == "pm" || ext == "conf" || ext == "ini" || ext == "env"
+        || ext == "makefile" || ext == "dockerfile" || ext == "gitignore" || ext == "cmake"
+    {
+        return ("#", "")
+    }
+    if ext == "sql" || ext == "lua" || ext == "hs" || ext == "elm" || ext == "ada" {
+        return ("--", "")
+    }
+    if ext == "css" {
+        return ("/*", "*/")
+    }
+    if ext == "html" || ext == "htm" || ext == "xml" || ext == "svg" || ext == "vue" || ext == "md" || ext == "markdown" {
+        return ("<!--", "-->")
+    }
+    ("//", "")
+}
+
+pub fn toggle_comment(mut b: Buffer, path: str) {
+    let (prefix, suffix) = comment_delims(path)
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let ranges: Vec<(u32, u32)> = covered_line_ranges(b)
+    let edits: Vec<RawEdit> = []
+
+    let has_nonblank: bool = false
+    let all_commented: bool = true
+    let min_indent: u32 = 0xFFFF_FFFFu32
+    let p_len: u64 = prefix.len()
+    let s_len: u64 = suffix.len()
+
+    for r in ranges {
+        let li: u32 = r.0
+        while li <= r.1 {
+            let ln: view str = b.line(li)
+            if !is_blank_line(ln) {
+                has_nonblank = true
+                let ind: u32 = first_non_space_col(ln)
+                if ind < min_indent { min_indent = ind }
+                let trimmed: view str = std.text.trim_view(ln)
+                if !trimmed.starts_with(prefix) || (s_len > 0u64 && !trimmed.ends_with(suffix)) {
+                    all_commented = false
+                }
+            }
+            li += 1u32
+        }
+    }
+
+    if !has_nonblank {
+        all_commented = false
+        min_indent = 0u32
+    }
+
+    for r in ranges {
+        let li: u32 = r.0
+        while li <= r.1 {
+            let ln: view str = b.line(li)
+            if has_nonblank && is_blank_line(ln) {
+                li += 1u32
+                continue
+            }
+            if all_commented {
+                let ind: u64 = first_non_space_col(ln).to_u64()
+                // Remove suffix first if block comment so prefix indices stay valid.
+                if s_len > 0u64 {
+                    let trimmed_end: u64 = std.text.trim_end_view(ln).len()
+                    if trimmed_end >= ind + p_len + s_len {
+                        let suf_start: u64 = trimmed_end - s_len
+                        let cut_start: u64 = if suf_start > ind + p_len && ln.byte(suf_start - 1u64) == 32u8 {
+                            suf_start - 1u64
+                        } else {
+                            suf_start
+                        }
+                        let _ = buf_exec_edit(
+                            mut b,
+                            Pos { line: li, col: cut_start.to_u32() },
+                            Pos { line: li, col: trimmed_end.to_u32() },
+                            "",
+                            mut edits,
+                        )
+                    }
+                }
+                let ln2: view str = b.line(li)
+                let cut_end: u64 = ind + p_len
+                if cut_end < ln2.len() && ln2.byte(cut_end) == 32u8 {
+                    cut_end += 1u64
+                }
+                let removed: u32 = (cut_end - ind).to_u32()
+                let _ = buf_exec_edit(
+                    mut b,
+                    Pos { line: li, col: ind.to_u32() },
+                    Pos { line: li, col: cut_end.to_u32() },
+                    "",
+                    mut edits,
+                )
+                let si: u64 = 0u64
+                while si < new_sels.len() {
+                    let s: Sel = new_sels[si]
+                    let a: Pos = if s.anchor.line == li && s.anchor.col > ind.to_u32() {
+                        Pos { line: li, col: if s.anchor.col >= ind.to_u32() + removed { s.anchor.col - removed } else { ind.to_u32() } }
+                    } else { s.anchor }
+                    let h: Pos = if s.head.line == li && s.head.col > ind.to_u32() {
+                        Pos { line: li, col: if s.head.col >= ind.to_u32() + removed { s.head.col - removed } else { ind.to_u32() } }
+                    } else { s.head }
+                    new_sels[si] = Sel { anchor: a, head: h }
+                    si += 1u64
+                }
+            } else {
+                let col: u32 = if min_indent.to_u64() <= ln.len() { min_indent } else { ln.len().to_u32() }
+                if s_len > 0u64 {
+                    let end_col: u32 = ln.len().to_u32()
+                    let add_suf: str = std.text.with_capacity(s_len + 1u64)
+                    add_suf.push_byte(32u8)
+                    add_suf.push(suffix)
+                    let _ = buf_exec_edit(mut b, Pos { line: li, col: end_col }, Pos { line: li, col: end_col }, add_suf, mut edits)
+                }
+                let add_pre: str = std.text.with_capacity(p_len + 1u64)
+                add_pre.push(prefix)
+                add_pre.push_byte(32u8)
+                let add_len: u32 = add_pre.len().to_u32()
+                let _ = buf_exec_edit(mut b, Pos { line: li, col }, Pos { line: li, col }, add_pre, mut edits)
+                let si: u64 = 0u64
+                while si < new_sels.len() {
+                    let s: Sel = new_sels[si]
+                    let a: Pos = if s.anchor.line == li && s.anchor.col >= col { Pos { line: li, col: s.anchor.col + add_len } } else { s.anchor }
+                    let h: Pos = if s.head.line == li && s.head.col >= col { Pos { line: li, col: s.head.col + add_len } } else { s.head }
+                    new_sels[si] = Sel { anchor: a, head: h }
+                    si += 1u64
+                }
+            }
+            li += 1u32
+        }
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}
+
+pub fn move_lines(mut b: Buffer, up: bool) {
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let ranges: Vec<(u32, u32)> = covered_line_ranges(b)
+    let edits: Vec<RawEdit> = []
+    let lc: u32 = b.line_count()
+
+    if up {
+        let min_free: u32 = 0u32
+        for r in ranges {
+            let (a, z) = r
+            if a > min_free {
+                let above: str = b.line(a - 1u32).to_owned()
+                let block_text: str = buf_slice_text(
+                    b,
+                    Pos { line: a, col: 0u32 },
+                    Pos { line: z, col: b.line(z).len().to_u32() },
+                )
+                let rep: str = std.text.with_capacity(block_text.len() + 1u64 + above.len())
+                rep.push(block_text)
+                rep.push_byte(10u8)
+                rep.push(above)
+                let _ = buf_exec_edit(
+                    mut b,
+                    Pos { line: a - 1u32, col: 0u32 },
+                    Pos { line: z, col: b.line(z).len().to_u32() },
+                    rep,
+                    mut edits,
+                )
+                let si: u64 = 0u64
+                while si < new_sels.len() {
+                    let s: Sel = new_sels[si]
+                    let a_pos: Pos = if s.anchor.line >= a && s.anchor.line <= z {
+                        Pos { line: s.anchor.line - 1u32, col: s.anchor.col }
+                    } else { s.anchor }
+                    let h_pos: Pos = if s.head.line >= a && s.head.line <= z {
+                        Pos { line: s.head.line - 1u32, col: s.head.col }
+                    } else { s.head }
+                    new_sels[si] = Sel { anchor: a_pos, head: h_pos }
+                    si += 1u64
+                }
+                min_free = z
+            } else {
+                min_free = z + 1u32
+            }
+        }
+    } else {
+        let max_free: u32 = lc - 1u32
+        let ri: u64 = ranges.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let (a, z) = ranges[ri]
+            if z < max_free {
+                let below: str = b.line(z + 1u32).to_owned()
+                let block_text: str = buf_slice_text(
+                    b,
+                    Pos { line: a, col: 0u32 },
+                    Pos { line: z, col: b.line(z).len().to_u32() },
+                )
+                let rep: str = std.text.with_capacity(below.len() + 1u64 + block_text.len())
+                rep.push(below)
+                rep.push_byte(10u8)
+                rep.push(block_text)
+                let _ = buf_exec_edit(
+                    mut b,
+                    Pos { line: a, col: 0u32 },
+                    Pos { line: z + 1u32, col: b.line(z + 1u32).len().to_u32() },
+                    rep,
+                    mut edits,
+                )
+                let si: u64 = 0u64
+                while si < new_sels.len() {
+                    let s: Sel = new_sels[si]
+                    let a_pos: Pos = if s.anchor.line >= a && s.anchor.line <= z {
+                        Pos { line: s.anchor.line + 1u32, col: s.anchor.col }
+                    } else { s.anchor }
+                    let h_pos: Pos = if s.head.line >= a && s.head.line <= z {
+                        Pos { line: s.head.line + 1u32, col: s.head.col }
+                    } else { s.head }
+                    new_sels[si] = Sel { anchor: a_pos, head: h_pos }
+                    si += 1u64
+                }
+                max_free = a
+            } else {
+                max_free = if a > 0u32 { a - 1u32 } else { 0u32 }
+            }
+        }
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}
+
+pub fn copy_lines(mut b: Buffer, up: bool) {
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let ranges: Vec<(u32, u32)> = covered_line_ranges(b)
+    let edits: Vec<RawEdit> = []
+
+    let ri: u64 = ranges.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let (a, z) = ranges[ri]
+        let count: u32 = z - a + 1u32
+        let block_text: str = buf_slice_text(
+            b,
+            Pos { line: a, col: 0u32 },
+            Pos { line: z, col: b.line(z).len().to_u32() },
+        )
+        let end_col: u32 = b.line(z).len().to_u32()
+        let ins: str = std.text.with_capacity(1u64 + block_text.len())
+        ins.push_byte(10u8)
+        ins.push(block_text)
+        let _ = buf_exec_edit(mut b, Pos { line: z, col: end_col }, Pos { line: z, col: end_col }, ins, mut edits)
+
+        let si: u64 = 0u64
+        while si < new_sels.len() {
+            let s: Sel = new_sels[si]
+            // Shift selections below this block down by `count`, and for copy-down also shift selections inside this block.
+            let shift_a: bool = s.anchor.line > z || (!up && s.anchor.line >= a && s.anchor.line <= z)
+            let shift_h: bool = s.head.line > z || (!up && s.head.line >= a && s.head.line <= z)
+            let a_pos: Pos = if shift_a { Pos { line: s.anchor.line + count, col: s.anchor.col } } else { s.anchor }
+            let h_pos: Pos = if shift_h { Pos { line: s.head.line + count, col: s.head.col } } else { s.head }
+            new_sels[si] = Sel { anchor: a_pos, head: h_pos }
+            si += 1u64
+        }
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}
+
+priv fn word_bounds_at(ln: str, col: u64) -> (u32, u32) {
+    let n: u64 = ln.len()
+    if n == 0u64 { return (0u32, 0u32) }
+    let pivot: u64 = if col < n { col } else { std.text.prev_grapheme(ln, n) }
+    let cls: u8 = char_class(std.text.decode_char(ln, pivot).c)
+    // If caret sits right after a word (before whitespace/punct), prefer the word on the left.
+    if cls != 1u8 && col > 0u64 {
+        let left_p: u64 = std.text.prev_grapheme(ln, col)
+        if char_class(std.text.decode_char(ln, left_p).c) == 1u8 {
+            pivot = left_p
+            cls = 1u8
+        }
+    }
+    let start: u64 = pivot
+    while start > 0u64 {
+        let prev: u64 = std.text.prev_grapheme(ln, start)
+        if char_class(std.text.decode_char(ln, prev).c) != cls { break }
+        start = prev
+    }
+    let end: u64 = std.text.next_grapheme(ln, pivot)
+    while end < n {
+        if char_class(std.text.decode_char(ln, end).c) != cls { break }
+        end = std.text.next_grapheme(ln, end)
+    }
+    (start.to_u32(), end.to_u32())
+}
+
+pub fn select_word_at(mut b: Buffer, p: Pos) {
+    let cp: Pos = b.clamp(p)
+    let (s, e) = word_bounds_at(b.line(cp.line), cp.col.to_u64())
+    b.set_sel(Sel {
+        anchor: Pos { line: cp.line, col: s },
+        head: Pos { line: cp.line, col: e },
+    })
+}
+
+pub fn select_line_at(mut b: Buffer, line: u32) {
+    let lc: u32 = b.line_count()
+    let li: u32 = if line < lc { line } else { lc - 1u32 }
+    let end_p: Pos = if li + 1u32 < lc {
+        Pos { line: li + 1u32, col: 0u32 }
+    } else {
+        Pos { line: li, col: b.line(li).len().to_u32() }
+    }
+    b.set_sel(Sel { anchor: Pos { line: li, col: 0u32 }, head: end_p })
+}
+
+pub fn select_all(mut b: Buffer) {
+    let last: u32 = b.line_count() - 1u32
+    b.set_sel(Sel {
+        anchor: Pos { line: 0u32, col: 0u32 },
+        head: Pos { line: last, col: b.line(last).len().to_u32() },
+    })
+}
+
+priv fn sel_already_exists(b: Buffer, lo: Pos, hi: Pos) -> bool {
+    for s in b.sels {
+        if s.lo() == lo && s.hi() == hi { return true }
+    }
+    false
+}
+
+/// Find the next exact occurrence of `needle` (may be multi-line) starting at or after `from`,
+/// returning `(start_pos, end_pos)`. Wraps around if `wrap` is true.
+priv fn find_literal_from(b: Buffer, needle: str, from: Pos, wrap: bool) -> Option<(Pos, Pos)> {
+    if needle.is_empty() { return .None }
+    let lc: u32 = b.line_count()
+    if !needle.contains("\n") {
+        // Fast single-line search.
+        let li: u32 = from.line
+        let col: u64 = from.col.to_u64()
+        let pass: u8 = 0u8
+        while pass < 2u8 {
+            let end_line: u32 = if pass == 0u8 { lc } else { from.line + 1u32 }
+            while li < end_line {
+                let ln: view str = b.line(li)
+                let start_at: u64 = if pass == 0u8 && li == from.line { col } else { 0u64 }
+                if start_at <= ln.len() {
+                    let found: Option<u64> = try { .Some(std.text.find_from(ln, needle, start_at)?) } catch { std.NotFound { .. } => .None }
+                    if found is .Some(at) {
+                        if pass == 1u8 && li == from.line && at >= col {
+                            return .None
+                        }
+                        let m_lo: Pos = Pos { line: li, col: at.to_u32() }
+                        let m_hi: Pos = Pos { line: li, col: (at + needle.len()).to_u32() }
+                        if !sel_already_exists(b, m_lo, m_hi) {
+                            return .Some((m_lo, m_hi))
+                        }
+                        // Advance past this already-selected match on the same line.
+                        let cur: u64 = at + needle.len()
+                        while cur <= ln.len() {
+                            let f2: Option<u64> = try { .Some(std.text.find_from(ln, needle, cur)?) } catch { std.NotFound { .. } => .None }
+                            let .Some(at2) = f2 else { break }
+                            if pass == 1u8 && li == from.line && at2 >= col { return .None }
+                            let lo2: Pos = Pos { line: li, col: at2.to_u32() }
+                            let hi2: Pos = Pos { line: li, col: (at2 + needle.len()).to_u32() }
+                            if !sel_already_exists(b, lo2, hi2) {
+                                return .Some((lo2, hi2))
+                            }
+                            cur = at2 + needle.len()
+                        }
+                    }
+                }
+                li += 1u32
+            }
+            if !wrap { return .None }
+            li = 0u32
+            pass += 1u8
+        }
+        return .None
+    }
+
+    // Multi-line needle search.
+    let parts: Vec<str> = split_lf_lines(needle)
+    let pcount: u32 = parts.len().to_u32()
+    if pcount > lc { return .None }
+    let first_part: view str = parts[0u64]
+    let last_part: view str = parts[parts.len() - 1u64]
+
+    let pass: u8 = 0u8
+    let li: u32 = from.line
+    while pass < 2u8 {
+        let limit: u32 = if pass == 0u8 { lc - pcount + 1u32 } else {
+            let cap: u32 = from.line + 1u32
+            let max_l: u32 = lc - pcount + 1u32
+            if cap < max_l { cap } else { max_l }
+        }
+        while li < limit {
+            let ln: view str = b.line(li)
+            if ln.ends_with(first_part) {
+                let start_col: u64 = ln.len() - first_part.len()
+                let ok_pos: bool = if pass == 0u8 && li == from.line {
+                    start_col >= from.col.to_u64()
+                } else if pass == 1u8 && li == from.line {
+                    start_col < from.col.to_u64()
+                } else {
+                    true
+                }
+                if ok_pos {
+                    let matched: bool = true
+                    let pi: u32 = 1u32
+                    while pi + 1u32 < pcount {
+                        if b.line(li + pi) != parts[pi.to_u64()] {
+                            matched = false
+                            break
+                        }
+                        pi += 1u32
+                    }
+                    if matched && b.line(li + pcount - 1u32).starts_with(last_part) {
+                        let m_lo: Pos = Pos { line: li, col: start_col.to_u32() }
+                        let m_hi: Pos = Pos { line: li + pcount - 1u32, col: last_part.len().to_u32() }
+                        if !sel_already_exists(b, m_lo, m_hi) {
+                            return .Some((m_lo, m_hi))
+                        }
+                    }
+                }
+            }
+            li += 1u32
+        }
+        if !wrap { return .None }
+        li = 0u32
+        pass += 1u8
+    }
+    .None
+}
+
+pub fn select_next_occurrence(mut b: Buffer) {
+    let m: Sel = b.main()
+    if m.is_empty() {
+        let ln: view str = b.line(m.head.line)
+        let (s, e) = word_bounds_at(ln, m.head.col.to_u64())
+        if s < e {
+            b.set_sel(Sel {
+                anchor: Pos { line: m.head.line, col: s },
+                head: Pos { line: m.head.line, col: e },
+            })
+        }
+        return
+    }
+    let needle: str = buf_slice_text(b, m.lo(), m.hi())
+    if find_literal_from(b, needle, m.hi(), true) is .Some((lo, hi)) {
+        b.add_sel(Sel { anchor: lo, head: hi })
+    }
+}
+
+pub fn cut(mut b: Buffer) -> str {
+    let copied: str = b.selected_text()
+    let all_empty: bool = true
+    for s in b.sels {
+        if !s.is_empty() {
+            all_empty = false
+            break
+        }
+    }
+    if all_empty {
+        delete_line(mut b)
+        return copied
+    }
+
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let edits: Vec<RawEdit> = []
+    let k: u64 = b.sels.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s: Sel = b.sels[k]
+        if !s.is_empty() {
+            let lo: Pos = s.lo()
+            let hi: Pos = s.hi()
+            let end_p: Pos = buf_exec_edit(mut b, lo, hi, "", mut edits)
+            new_sels[k] = Sel { anchor: end_p, head: end_p }
+            shift_trailing_sels(mut new_sels, k + 1u64, lo, hi, end_p)
+        }
+    }
+    if !edits.is_empty() {
+        b.sels = move new_sels
+        buf_normalize_sels(mut b)
+        buf_clear_goal(mut b)
+        buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+    }
+    copied
+}
+
+priv fn line_indent_width(line: str) -> u32 {
+    let bytes: [u8] = line
+    let w: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if bytes[i] == 32u8 {
+            w += 1u32
+        } else if bytes[i] == 9u8 {
+            w += 4u32 - (w % 4u32)
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    w
+}
+
+pub fn fold_range(b: Buffer, line: u32) -> Option<(u32, u32)> {
+    let lc: u32 = b.line_count()
+    if line >= lc { return .None }
+    let header: view str = b.line(line)
+    if is_blank_line(header) { return .None }
+    let base_ind: u32 = line_indent_width(header)
+    let last_hidden: u32 = line
+    let j: u32 = line + 1u32
+    while j < lc {
+        let ln: view str = b.line(j)
+        if !is_blank_line(ln) {
+            let ind: u32 = line_indent_width(ln)
+            if ind > base_ind {
+                last_hidden = j
+            } else {
+                break
+            }
+        }
+        j += 1u32
+    }
+    if last_hidden > line {
+        .Some((line, last_hidden))
+    } else {
+        .None
+    }
+}
+
+priv fn lang_keywords_for_ext(ext: str) -> Vec<str> {
+    if ext == "blood" {
+        return ["fn", "pub", "priv", "struct", "enum", "trait", "impl", "type", "const", "let", "mut", "move", "view", "namespace", "if", "else", "match", "for", "in", "while", "loop", "break", "continue", "return", "try", "catch", "fail", "fails", "needs", "provide", "service", "layer", "defer", "errdefer", "assert", "test", "true", "false", "is", "where", "requires", "ensures", "linear"]
+    }
+    if ext == "rs" {
+        return ["fn", "pub", "struct", "enum", "trait", "impl", "type", "const", "static", "let", "mut", "mod", "use", "crate", "self", "Self", "super", "if", "else", "match", "for", "in", "while", "loop", "break", "continue", "return", "async", "await", "move", "ref", "where", "unsafe", "extern", "true", "false", "as", "dyn"]
+    }
+    if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" || ext == "mts" || ext == "cts" || ext == "vue" {
+        return ["function", "const", "let", "var", "class", "interface", "type", "enum", "extends", "implements", "import", "export", "from", "default", "if", "else", "switch", "case", "for", "while", "do", "break", "continue", "return", "throw", "try", "catch", "finally", "async", "await", "new", "this", "super", "typeof", "instanceof", "readonly", "public", "private", "protected", "true", "false", "null", "undefined", "void", "as", "in", "of"]
+    }
+    if ext == "py" || ext == "py3" {
+        return ["def", "class", "import", "from", "as", "if", "elif", "else", "for", "in", "while", "break", "continue", "return", "yield", "try", "except", "finally", "raise", "with", "pass", "lambda", "async", "await", "and", "or", "not", "is", "None", "True", "False", "global", "nonlocal", "assert", "del", "match", "case"]
+    }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hxx" {
+        return ["int", "void", "char", "float", "double", "bool", "long", "short", "unsigned", "signed", "const", "static", "extern", "struct", "enum", "union", "typedef", "class", "namespace", "template", "typename", "public", "private", "protected", "virtual", "override", "if", "else", "switch", "case", "default", "for", "while", "do", "break", "continue", "return", "sizeof", "auto", "nullptr", "true", "false", "include", "define"]
+    }
+    if ext == "go" {
+        return ["func", "package", "import", "type", "struct", "interface", "var", "const", "if", "else", "switch", "case", "default", "for", "range", "break", "continue", "return", "defer", "go", "select", "chan", "map", "true", "false", "nil"]
+    }
+    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "ksh" || ext == "fish" {
+        return ["if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac", "function", "local", "export", "return", "exit", "shift", "source", "echo", "printf", "read", "test", "true", "false"]
+    }
+    if ext == "sql" {
+        return ["SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON", "GROUP", "BY", "ORDER", "HAVING", "LIMIT", "OFFSET", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "INDEX", "DROP", "ALTER", "AS", "AND", "OR", "NOT", "NULL", "IS", "IN", "EXISTS", "DISTINCT", "UNION", "CASE", "WHEN", "THEN", "ELSE", "END"]
+    }
+    if ext == "java" || ext == "kt" || ext == "kts" || ext == "cs" || ext == "swift" {
+        return ["class", "struct", "interface", "enum", "fun", "func", "void", "public", "private", "protected", "internal", "static", "final", "override", "abstract", "val", "var", "let", "const", "import", "package", "if", "else", "switch", "when", "case", "for", "in", "while", "do", "break", "continue", "return", "try", "catch", "finally", "throw", "new", "this", "super", "true", "false", "null", "nil", "async", "await"]
+    }
+    if ext == "rb" || ext == "php" {
+        return ["def", "function", "class", "module", "end", "if", "elsif", "elseif", "else", "unless", "case", "when", "for", "while", "until", "do", "break", "next", "continue", "return", "begin", "rescue", "ensure", "try", "catch", "throw", "require", "include", "use", "namespace", "public", "private", "protected", "true", "false", "nil", "null", "self", "this"]
+    }
+    []
+}
+
+priv fn word_prefix_before(ln: str, col: u64) -> (u64, str) {
+    let start: u64 = col
+    while start > 0u64 {
+        let prev: u64 = std.text.prev_grapheme(ln, start)
+        if !is_word_char(std.text.decode_char(ln, prev).c) { break }
+        start = prev
+    }
+    (start, ln[start..col].clone())
+}
+
+priv fn starts_with_ignore_ascii_case(word: str, prefix: str) -> bool {
+    if word.len() < prefix.len() { return false }
+    std.text.eq_ignore_ascii_case(word[0u64..prefix.len()], prefix)
+}
+
+priv struct CompCand {
+    word: str,
+    exact_case: bool,
+    from_buf: bool,
+    dist: u32,
+    count: u32,
+}
+
+pub fn word_completions(b: Buffer, path: str, limit: u64) -> Vec<str> {
+    if limit == 0u64 { return [] }
+    let head: Pos = b.main().head
+    let ln: view str = b.line(head.line)
+    let (prefix_start, prefix) = word_prefix_before(ln, head.col.to_u64())
+    if prefix.is_empty() { return [] }
+
+    // Map word -> index in `cands`.
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    let cands: Vec<CompCand> = []
+
+    // Scan up to 2,500 lines around the caret so huge files stay responsive.
+    let lc: u32 = b.line_count()
+    let win_start: u32 = if head.line > 2500u32 { head.line - 2500u32 } else { 0u32 }
+    let win_end: u32 = if head.line + 2500u32 < lc { head.line + 2500u32 } else { lc }
+
+    let li: u32 = win_start
+    while li < win_end {
+        let line_s: view str = b.line(li)
+        let n: u64 = line_s.len()
+        let pos: u64 = 0u64
+        while pos < n {
+            let dec: std.text.Decoded = std.text.decode_char(line_s, pos)
+            if !is_word_char(dec.c) {
+                pos += dec.len
+                continue
+            }
+            let w_start: u64 = pos
+            pos += dec.len
+            while pos < n {
+                let d2: std.text.Decoded = std.text.decode_char(line_s, pos)
+                if !is_word_char(d2.c) { break }
+                pos += d2.len
+            }
+            // Skip the incomplete word currently under the caret.
+            if li == head.line && w_start == prefix_start && pos == head.col.to_u64() {
+                continue
+            }
+            let w_len: u64 = pos - w_start
+            if w_len <= prefix.len() { continue }
+            let w_view: view str = line_s[w_start..pos]
+            let exact: bool = w_view.starts_with(prefix)
+            if !exact && !starts_with_ignore_ascii_case(w_view, prefix) {
+                continue
+            }
+            let dist: u32 = if li >= head.line { li - head.line } else { head.line - li }
+            let w_owned: str = w_view.to_owned()
+            match seen.lookup(w_owned) {
+                .Some(idx) => {
+                    cands[idx].count += 1u32
+                    if dist < cands[idx].dist { cands[idx].dist = dist }
+                },
+                .None => {
+                    let idx: u64 = cands.len()
+                    seen.insert(w_owned.clone(), idx)
+                    cands.push(CompCand {
+                        word: move w_owned,
+                        exact_case: exact,
+                        from_buf: true,
+                        dist,
+                        count: 1u32,
+                    })
+                },
+            }
+        }
+        li += 1u32
+    }
+
+    // Add language keywords that match the prefix.
+    let kws: Vec<str> = lang_keywords_for_ext(path_ext_lower(path))
+    for kw in move kws {
+        if kw.len() <= prefix.len() { continue }
+        let exact: bool = kw.starts_with(prefix)
+        if !exact && !starts_with_ignore_ascii_case(kw, prefix) { continue }
+        if !seen.contains(kw) {
+            let idx: u64 = cands.len()
+            seen.insert(kw.clone(), idx)
+            cands.push(CompCand {
+                word: move kw,
+                exact_case: exact,
+                from_buf: false,
+                dist: 0xFFFF_FFFFu32,
+                count: 0u32,
+            })
+        }
+    }
+
+    cands.sort_by { a, c =>
+        if a.exact_case != c.exact_case {
+            return if a.exact_case { .Less } else { .Greater }
+        }
+        if a.from_buf != c.from_buf {
+            return if a.from_buf { .Less } else { .Greater }
+        }
+        if a.from_buf {
+            let d_cmp: Ordering = a.dist.cmp(c.dist)
+            if d_cmp != .Equal { return d_cmp }
+            let f_cmp: Ordering = c.count.cmp(a.count)
+            if f_cmp != .Equal { return f_cmp }
+        }
+        let l_cmp: Ordering = a.word.len().cmp(c.word.len())
+        if l_cmp != .Equal { return l_cmp }
+        std.text.cmp(a.word, c.word)
+    }
+
+    let out: Vec<str> = Vec.with_capacity<str>(if cands.len() < limit { cands.len() } else { limit })
+    let i: u64 = 0u64
+    while i < cands.len() && out.len() < limit {
+        out.push(cands[i].word.clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn apply_completion(mut b: Buffer, word: str) {
+    let before_sels: Vec<Sel> = b.sels.clone()
+    let before_main: u64 = b.main_idx
+    let new_sels: Vec<Sel> = b.sels.clone()
+    let edits: Vec<RawEdit> = []
+
+    let k: u64 = b.sels.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s: Sel = b.sels[k]
+        let rep_from: Pos = if s.is_empty() {
+            let (ws, _) = word_prefix_before(b.line(s.head.line), s.head.col.to_u64())
+            Pos { line: s.head.line, col: ws.to_u32() }
+        } else {
+            s.lo()
+        }
+        let rep_to: Pos = s.hi()
+        let end_p: Pos = buf_exec_edit(mut b, rep_from, rep_to, word, mut edits)
+        new_sels[k] = Sel { anchor: end_p, head: end_p }
+        shift_trailing_sels(mut new_sels, k + 1u64, rep_from, rep_to, end_p)
+    }
+
+    if edits.is_empty() { return }
+    b.sels = move new_sels
+    buf_normalize_sels(mut b)
+    buf_clear_goal(mut b)
+    buf_push_undo(mut b, move edits, move before_sels, before_main, .None, 0u64)
+}

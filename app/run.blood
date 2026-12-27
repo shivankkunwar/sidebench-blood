@@ -1,0 +1,298 @@
+/// The frame: top bar, spaces rail, run room, status bar and toast.
+namespace sidebench
+
+pub fn view(m: App, mut f: Frame) {
+    // What lies on top is drawn last, but it decides whether things below feel the pointer.
+    let (px, py) = (f.px, f.py)
+    if m.covered() { f.px = FAR; f.py = FAR }
+    if m.reviewing() { view_review(m, mut f, m.stage(.Review)) } else { view_run(m, mut f) }
+    view_top_bar(m, mut f)
+    view_rail(m, mut f)
+    view_status(m, mut f)
+    f.px = px
+    f.py = py
+    f.lift()
+    view_toast(m, mut f)
+    view_top(m, mut f)
+}
+
+fn hint(m: App, key: str) -> str { if m.mac { "⌘${key}" } else { "Alt+${key}" } }
+
+fn view_top_bar(m: App, mut f: Frame) {
+    f.lift()
+    f.fill(0.0, 0.0, f.w, TOP_H, rgb(RAIL))
+    f.fill(0.0, TOP_H - 1.0, f.w, 1.0, veil(LINE))
+    let name = m.lay.spaces[m.six()].name
+    let ww = f.text(12.0, 0.0, 200.0, TOP_H - 1.0, "Sidebench", ink(INK, 13.0, .Semi))
+    let _ = f.text(12.0 + ww + 8.0, 0.0, 260.0, TOP_H - 1.0, name, ink(MUTED, 11.0, .Mono))
+    // Run | Review, centred.
+    let dirty = m.dirty_count(m.space_id())
+    let count = if dirty > 0u64 { "${dirty}" } else { "" }
+    let label = ink(INK_2, 13.0)
+    let small = ink(WAITING, 10.0, .Mono)
+    let rw = f.width("Run", label) + 24.0
+    let vw = f.width("Review", label) + 24.0 + (if dirty > 0u64 { f.width(count, small) + 5.0 } else { 0.0 })
+    let key = hint(m, "E")
+    let kw = f.width(key, ink(INK_2, 10.0, .Mono)) + 12.0
+    let seg = rw + vw + 8.0
+    let x = snap((f.w - seg - 8.0 - kw) / 2.0)
+    f.boxed(ui.Rect.new(x, 3.0, seg, 30.0), 7.0, rgb(CANVAS), veil(LINE))
+    let run = ui.Rect.new(x + 3.0, 6.0, rw, 24.0)
+    let rev = ui.Rect.new(x + 5.0 + rw, 6.0, vw, 24.0)
+    let hr = f.spot(run, .Room(.Run), "Run")
+    let hv = f.spot(rev, .Room(.Review), "Review")
+    f.round(if m.reviewing() { rev } else { run }, 5.0, rgb(RAISED))
+    let _ = f.text(run.x + 12.0, run.y, rw, 24.0, "Run", Ink { color: rgb(if !m.reviewing() || hr { INK } else { INK_2 }), ..label })
+    let tw = f.text(rev.x + 12.0, rev.y, vw, 24.0, "Review", Ink { color: rgb(if m.reviewing() || hv { INK } else { INK_2 }), ..label })
+    let _ = f.text(rev.x + 17.0 + tw, rev.y, 40.0, 24.0, count, small)
+    let _ = f.kbd(x + seg + 8.0, TOP_H / 2.0, key)
+    let b = m.branch(m.space_id())
+    let bi = ink(MUTED, 11.0, .Mono)
+    let bw = std.f32.min(f.width(b, bi), 300.0)
+    let _ = f.text(f.w - 12.0 - bw, 0.0, bw, TOP_H - 1.0, b, bi)
+}
+
+pub fn App.dirty_count(m: App, sid: u32) -> u64 {
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r == m.repos.len() { return 0u64 }
+    match m.repos[r].status { .Some(s) => s.files.len(), .None => 0u64 }
+}
+pub fn App.branch(m: App, sid: u32) -> str {
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r == m.repos.len() { return "" }
+    match m.repos[r].status { .Some(s) => s.branch.clone(), .None => "" }
+}
+
+fn agent_dot(mut f: Frame, cx: f32, cy: f32, d: f32, a: Agent, rest: f32) {
+    f.dot(cx, cy, d, match a { .Idle => rgb(MUTED, rest), .Working => rgb(WORKING), .Waiting => rgb(WAITING) })
+}
+
+fn initials(name: str) -> str {
+    let out = ""
+    let word = false
+    let n = 0u32
+    for i in 0u64..name.len() {
+        let b = lower(name.byte(i))
+        let good = digit(b) || (b >= 97u8 && b <= 122u8)
+        if good && !word && n < 2u32 { out.push(name[i..i + 1u64]); n += 1u32 }
+        word = good
+    }
+    if n < 2u32 {
+        out = ""
+        let at = 0u64
+        for _ in 0u32..2u32 {
+            if at >= name.len() { break }
+            let next = at + 1u64
+            while next < name.len() && (name.byte(next) & 0xC0u8) == 0x80u8 { next += 1u64 }
+            out.push(name[at..next])
+            at = next
+        }
+    }
+    if out.is_empty() { "SP" } else { std.text.ascii_upper_str(out).clone() }
+}
+
+pub fn view_rail(m: App, mut f: Frame) {
+    f.lift()
+    let compact = m.rail_compact()
+    let w = if compact { RAIL_COMPACT } else { m.rail_w() }
+    let h = f.h - TOP_H - STATUS_H
+    f.fill(0.0, TOP_H, w, h, rgb(RAIL))
+    f.fill(w - 1.0, TOP_H, 1.0, h, veil(LINE))
+    if compact {
+        let r = ui.Rect.new((w - 22.0) / 2.0, TOP_H + 5.0, 22.0, 22.0)
+        let hot = f.spot(r, .RailToggle, "Expand spaces rail")
+        if hot { f.round(r, 5.0, rgb(RAISED)) }
+        f.icon(r.x, r.y, 22.0, 22.0, IC_RIGHT, 13.0, rgb(if hot { INK } else { MUTED }))
+    } else {
+        let _ = f.text(10.0, TOP_H, 100.0, 32.0, "SPACES", ink(MUTED, 10.0, .Semi))
+        let right = w - 10.0
+        if m.reviewing() {
+            let r = ui.Rect.new(right - 22.0, TOP_H + 5.0, 22.0, 22.0)
+            let hot = f.spot(r, .RailToggle, "Minimize spaces rail")
+            if hot { f.round(r, 5.0, rgb(RAISED)) }
+            f.icon(r.x, r.y, 22.0, 22.0, IC_LEFT, 13.0, rgb(if hot { INK } else { MUTED }))
+            right -= 26.0
+        }
+        let key = hint(m, "N")
+        let _ = f.kbd(right - f.width(key, ink(INK_2, 10.0, .Mono)) - 12.0, TOP_H + 16.0, key)
+    }
+    let list = ui.Rect.new(0.0, TOP_H + 32.0, w - 1.0, h - 32.0 - 41.0)
+    let step: f32 = if compact { 42.0 } else { 50.0 }
+    let off = f.scroll(list, .Rail, m.scroll[ScrollId.Rail.ix()], 12.0 + m.lay.spaces.len().to_f32() * step)
+    let y = list.y + 4.0 - off
+    for i in 0u64..m.lay.spaces.len() {
+        if compact { view_tile(m, mut f, i, y, w) } else { view_space(m, mut f, i, y, w) }
+        y += step
+    }
+    f.unclip()
+    let fy = f.h - STATUS_H - 41.0
+    f.fill(0.0, fy, w - 1.0, 1.0, veil(LINE))
+    let add = ui.Rect.new(6.0, fy + 7.0, w - 13.0, 28.0)
+    let hot = f.spot(add, .NewSpace, "New Space in terminal folder (${hint(m, "N")}) · Open Folder… (Shift+${hint(m, "N")})")
+    f.boxed(add, 7.0, veil(if hot { 0.1 } else { 0.05 }), veil(0.08))
+    let _ = f.text(add.x, add.y, add.w, add.h, if compact { "+" } else { "+ New Space" }, ink(if hot { INK } else { INK_2 }, 13.0).centered())
+    let edge = ui.Rect.new(w - 4.0, TOP_H, 8.0, h)
+    let on = f.spot(edge, .RailEdge, "Drag to resize · Double-click to reset", .ResizeEW)
+    if on || f.pressed == .RailEdge { f.lift(); f.fill(w - 1.0, TOP_H, 2.0, h, rgb(FOCUS)) }
+}
+
+fn view_space(m: App, mut f: Frame, i: u64, y: f32, w: f32) {
+    let s = m.lay.spaces[i]
+    let r = ui.Rect.new(6.0, y, w - 13.0, 47.0)
+    let hot = f.spot(r, .Space(s.id), s.name)
+    if s.id == m.space_id() { f.boxed(r, 7.0, veil(0.085), veil(0.06)) } else if hot { f.round(r, 7.0, veil(0.045)) }
+    let x = r.x + 10.0
+    let right = r.x + r.w - 10.0
+    agent_dot(mut f, x + 3.0, y + 16.0, 6.0, m.space_agent(i), 0.5)
+    if m.lay.spaces.len() > 1u64 {
+        let c = ui.Rect.new(right - 14.0, y + 8.0, 16.0, 16.0)
+        // Only shown while the pointer is on the row; still a target for screen readers.
+        let over = f.spot(c, .CloseSpace(s.id), "Close space")
+        if f.over(r) { let _ = f.text(c.x, c.y, 16.0, 16.0, "×", ink(if over { INK } else { MUTED }, 13.0).centered()) }
+        right -= 18.0
+    }
+    let dirty = m.dirty_count(s.id)
+    if dirty > 0u64 {
+        let di = ink(WAITING, 10.5, .Mono)
+        let t = "${dirty}"
+        let dw = f.width(t, di)
+        let _ = f.text(right - dw, y + 7.0, dw, 18.0, t, di)
+        right -= dw + 6.0
+    }
+    let _ = f.text(x + 12.0, y + 7.0, right - x - 12.0, 18.0, s.name, ink(INK, 13.0))
+    let px = r.x + r.w - 10.0
+    if m.repo_ix(s.id) is .Some(k) {
+        let pi = ink(PORT, 10.0, .Mono)
+        let n = m.repos[k].live.len()
+        while n > 0u64 {
+            n -= 1u64
+            let p = m.repos[k].live[n]
+            let t = ":${p}"
+            let pw = f.width(t, pi) + 8.0
+            px -= pw
+            let pr = ui.Rect.new(px, y + 26.0, pw, 14.0)
+            let over = f.spot(pr, .Port(p), "Open http://localhost:${p}", .Pointer)
+            f.round(pr, 3.0, rgb(PORT, if over { 0.26 } else { 0.14 }))
+            let _ = f.text(px, y + 26.0, pw, 14.0, t, pi.centered())
+            px -= 3.0
+        }
+    }
+    let b = m.branch(s.id)
+    let _ = f.text(x + 12.0, y + 25.0, px - x - 14.0, 16.0, if b.is_empty() { "—" } else { b }, ink(MUTED, 10.5, .Mono))
+}
+
+fn view_tile(m: App, mut f: Frame, i: u64, y: f32, w: f32) {
+    let s = m.lay.spaces[i]
+    let r = ui.Rect.new((w - 37.0) / 2.0, y, 36.0, 36.0)
+    let b = m.branch(s.id)
+    let hot = f.spot(r, .Space(s.id), if b.is_empty() { "${s.name}\n${s.cwd}" } else { "${s.name} · ${b}\n${s.cwd}" })
+    let on = s.id == m.space_id()
+    if on {
+        f.boxed(r, 8.0, rgb(RAISED), veil(LINE_STRONG))
+        f.round(ui.Rect.new(r.x - 9.0, y + 8.0, 2.0, 20.0), 1.0, rgb(INK))
+    } else if hot { f.round(r, 8.0, rgb(RAISED)) }
+    let _ = f.text(r.x, y, 36.0, 36.0, initials(s.name), ink(if on || hot { INK } else { INK_2 }, 11.0, .Mono).centered())
+    agent_dot(mut f, r.x + 29.5, y + 29.5, 5.0, m.space_agent(i), 0.4)
+    let dirty = m.dirty_count(s.id)
+    if dirty > 0u64 {
+        let t = if dirty > 9u64 { "9+" } else { "${dirty}" }
+        let bw = std.f32.max(14.0, f.width(t, ink(WAITING, 9.0, .Mono)) + 8.0)
+        let br = ui.Rect.new(r.x + 39.0 - bw, y - 2.0, bw, 14.0)
+        f.lift()
+        f.boxed(br, 7.0, rgb(CANVAS), veil(LINE_STRONG))
+        let _ = f.text(br.x, br.y, bw, 14.0, t, ink(WAITING, 9.0, .Mono).centered())
+    }
+}
+
+fn view_run(m: App, mut f: Frame) {
+    for s in m.slots { view_pane_box(m, mut f, s) }
+    for i in 0u64..m.bars.len() {
+        let b = m.bars[i].r
+        f.lift()
+        f.fill(b.x, b.y, b.w, b.h, veil(0.14))
+        let grip = if m.bars[i].row { ui.Rect.new(b.x - 3.0, b.y, 8.0, b.h) } else { ui.Rect.new(b.x, b.y - 3.0, b.w, 8.0) }
+        let act = Act.Divider(i.to_u32())
+        let hot = f.spot(grip, act, "Drag to resize · Double-click to reset", if m.bars[i].row { .ResizeEW } else { .ResizeNS })
+        if hot || f.pressed == act {
+            let (cx, cy) = (b.x + b.w / 2.0, b.y + b.h / 2.0)
+            f.round(if m.bars[i].row { ui.Rect.new(cx - 1.0, cy - 14.0, 2.0, 28.0) } else { ui.Rect.new(cx - 14.0, cy - 1.0, 28.0, 2.0) }, 1.0, rgb(FOCUS))
+        }
+    }
+}
+
+fn view_pane_box(m: App, mut f: Frame, s: Slot) {
+    let on = m.lay.spaces[m.six()].focused == s.id
+    f.lift()
+    f.clip(s.r)
+    f.fill(s.r.x, s.r.y, s.r.w, PANE_BAR_H, rgb(if on { 0x070707 } else { 0x040404 }))
+    f.fill(s.r.x, s.r.y + PANE_BAR_H - 1.0, s.r.w, 1.0, veil(if on { LINE_STRONG } else { LINE }))
+    if on { f.fill(s.r.x, s.r.y, s.r.w, 1.5, rgb(ACCENT)) }
+    let bar = ui.Rect.new(s.r.x, s.r.y, s.r.w, PANE_BAR_H)
+    let _ = f.spot(bar, .Pane(s.id), "")
+    let agent = match m.term_ix(s.id) { .Some(t) => m.terms[t].watch.state, .None => Agent.Idle }
+    agent_dot(mut f, s.r.x + 12.0, s.r.y + 13.0, 6.0, agent, 0.45)
+    let color = if on { INK } else { MUTED }
+    let x = s.r.x + 21.0
+    x += f.text(x, s.r.y, 120.0, PANE_BAR_H, "shell #${s.id}", ink(color, 11.0, .Mono)) + 6.0
+    let pin = m.pinned(s.id)
+    if !pin.is_empty() {
+        let pi = ink(INK, 10.0, .Mono)
+        let pw = std.f32.min(f.width(pin, pi) + 12.0, std.f32.max(40.0, s.r.w - 320.0))
+        f.boxed(ui.Rect.new(x, s.r.y + 5.0, pw, 16.0), 3.0, rgb(RAISED), veil(LINE))
+        let _ = f.text(x + 6.0, s.r.y + 5.0, pw - 12.0, 16.0, pin, pi)
+    }
+    // Buttons, from the right edge.
+    let bi = ink(MUTED, 10.5)
+    let right = s.r.x + s.r.w - 9.0
+    if m.slots.len() > 1u64 {
+        right -= f.width("×", bi) + 12.0
+        let _ = f.text_button(right, s.r.y + 3.5, 19.0, 6.0, "×", "Close pane (Alt+W / Cmd+W)", .ClosePane(s.id), bi)
+        right -= 3.0
+    }
+    right -= f.width("Split B", bi) + 12.0
+    let _ = f.text_button(right, s.r.y + 3.5, 19.0, 6.0, "Split B", "Split bottom (Alt+Shift+D / Cmd+Shift+D)", .Split { id: s.id, axis: .Column }, bi)
+    right -= f.width("Split R", bi) + 15.0
+    let _ = f.text_button(right, s.r.y + 3.5, 19.0, 6.0, "Split R", "Split right (Alt+D / Cmd+D)", .Split { id: s.id, axis: .Row }, bi)
+    let pl = if pin.is_empty() { "Pin" } else { "Unpin" }
+    right -= f.width(pl, bi) + 15.0
+    let _ = f.text_button(right, s.r.y + 3.5, 19.0, 6.0, pl, "Pin startup command", .Pin(s.id), bi)
+    if m.pin_for == s.id {
+        right -= 133.0
+        f.field(ui.Rect.new(right, s.r.y + 3.5, 130.0, 19.0), m.fields[FieldId.Pin.ix()], .Pin, m.field_on(.Pin), m.blink, field_look(.Pin))
+    }
+    f.unclip()
+    view_term(m, mut f, s.id, on)
+}
+
+/// The grid of one terminal, with its background.
+pub fn view_term(m: App, mut f: Frame, id: u32, on: bool) {
+    if m.term_ix(id) is .Some(t) {
+        let r = m.terms[t].r
+        f.lift()
+        f.fill(r.x, r.y, r.w, r.h, rgb(if on { 0x121212 } else { 0x0E0E0E }))
+        let _ = f.spot(r, .Pane(id), "Terminal ${id}", if m.terms[t].st.hover is .Some(_) { .Pointer } else { .Text })
+        f.pane(r, id)
+    }
+}
+
+fn view_status(m: App, mut f: Frame) {
+    f.lift()
+    let y = f.h - STATUS_H
+    f.fill(0.0, y, f.w, STATUS_H, rgb(RAIL))
+    f.fill(0.0, y, f.w, 1.0, veil(LINE))
+    let i = ink(MUTED, 11.0, .Mono)
+    let right = "first paint ${if m.first_paint_ms > 0.0 { std.text.fmt_f32_fixed(m.first_paint_ms, 2u64) } else { "—" }} ms"
+    let rw = f.width(right, i)
+    let _ = f.text(12.0, y + 1.0, f.w - rw - 48.0, STATUS_H - 1.0, m.cwd(), i)
+    let _ = f.text(f.w - 12.0 - rw, y + 1.0, rw, STATUS_H - 1.0, right, i)
+}
+
+fn view_toast(m: App, mut f: Frame) {
+    if m.toast.is_empty() { return }
+    let i = ink(INK, 11.0, .Mono)
+    let w = std.f32.min(f.width(m.toast, i) + 22.0, f.w - 28.0)
+    let r = ui.Rect.new(f.w - 14.0 - w, f.h - STATUS_H - 14.0 - 28.0, w, 28.0)
+    shadow(mut f, r, 6.0)
+    f.boxed(r, 6.0, rgb(RAISED), veil(LINE_STRONG))
+    let _ = f.text(r.x + 11.0, r.y, w - 22.0, 28.0, m.toast, i)
+}

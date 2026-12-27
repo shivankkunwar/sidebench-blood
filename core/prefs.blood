@@ -1,0 +1,168 @@
+namespace core
+
+priv const APP_ID: str = "dev.sidebench.desktop"
+
+pub struct Prefs {
+    priv path: str,
+    priv entries: Map<str, f32>,
+    priv dirty: bool,
+}
+
+/// Loads saved numeric prefs from a JSON object file; missing or broken files yield empty prefs.
+pub fn Prefs.load(path: str) -> Prefs needs { std.sys.Fs } {
+    let entries: Map<str, f32> = Map.new()
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if raw_opt is .Some(raw) {
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(raw)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed_opt is .Some(v) {
+            match v {
+                .Object { keys, values } => {
+                    for i in 0u64..keys.len() {
+                        let num_opt: Option<f64> = match values[i].as_f64() {
+                            .Some(n) => .Some(n),
+                            .None => match values[i].as_str() {
+                                .Some(s) => try { .Some(std.num.parse_f64(s)?) } catch {
+                                    std.Malformed { .. } => .None,
+                                },
+                                .None => .None,
+                            },
+                        }
+                        if num_opt is .Some(n) {
+                            if std.f64.is_finite(n) {
+                                entries.insert(keys[i].clone(), n.to_f32())
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    Prefs {
+        path: path.clone(),
+        entries,
+        dirty: false,
+    }
+}
+
+/// Prefs that are not tied to a file yet.
+pub fn Prefs.empty() -> Prefs { Prefs { path: "", entries: Map.new(), dirty: false } }
+
+/// Reads a stored number clamped to `[min, max]`, matching `readStoredNumber` in `resize.ts`.
+pub fn Prefs.get(p: Prefs, key: str, fallback: f32, min: f32, max: f32) -> f32 {
+    let .Some(val) = p.entries.lookup(key) else {
+        return fallback
+    }
+    if !std.f32.is_finite(val) {
+        return fallback
+    }
+    std.f32.max(min, std.f32.min(max, val))
+}
+
+/// Rounds `value` to 2 decimal places and marks prefs dirty when the value changed.
+pub fn Prefs.set(mut p: Prefs, key: str, value: f32) {
+    if !std.f32.is_finite(value) {
+        return
+    }
+    let rounded = (std.f64.round(value.to_f64() * 100.0) / 100.0).to_f32()
+    let clean = if rounded == 0.0f32 { 0.0f32 } else { rounded }
+    if p.entries.lookup(key) is .Some(prev) {
+        if prev == clean {
+            return
+        }
+    }
+    p.entries.insert(key.clone(), clean)
+    p.dirty = true
+}
+
+/// Writes prefs atomically if modified since load or last save.
+pub fn Prefs.save_if_dirty(mut p: Prefs) needs { std.sys.Fs } fails { Fail } {
+    if !p.dirty {
+        return
+    }
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent_in(flavor, p.path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail Fail { message: "mkdir failed: ${io_text(e)}" },
+            }
+        }
+    }
+
+    let keys_sorted: Vec<str> = []
+    for k in p.entries.keys_view() {
+        keys_sorted.push(k.clone())
+    }
+    keys_sorted.sort()
+
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    for k in keys_sorted {
+        if p.entries.lookup(k) is .Some(v) {
+            if std.f32.is_finite(v) {
+                w.field_f64(k, std.f64.round(v.to_f64() * 100.0) / 100.0)
+            }
+        }
+    }
+    w.end_object()
+    let compact = std.json.Writer.finish(move w)
+    let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+
+    try {
+        std.sys.Fs.write(p.path, std.bytes.of_str(pretty))?
+    } catch {
+        e => fail Fail { message: "save prefs failed: ${io_text(e)}" },
+    }
+    p.dirty = false
+}
+
+/// Returns the platform config directory matching Tauri's `app_config_dir()` for `dev.sidebench.desktop`.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    match std.os.target() {
+        .Windows => {
+            if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
+                return std.path.join_in(flavor, appdata, APP_ID)
+            }
+            if std.sys.Env.var_non_empty("USERPROFILE") is .Some(home) {
+                let roaming = std.path.join_in(flavor, std.path.join_in(flavor, home, "AppData"), "Roaming")
+                return std.path.join_in(flavor, roaming, APP_ID)
+            }
+            let tmp = std.sys.Env.var_non_empty("TEMP") ?? "C:\\Temp"
+            std.path.join_in(flavor, tmp, "sidebench")
+        },
+        .MacOs => {
+            if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+                let sup = std.path.join_in(flavor, std.path.join_in(flavor, home, "Library"), "Application Support")
+                return std.path.join_in(flavor, sup, APP_ID)
+            }
+            let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+            std.path.join_in(flavor, tmp, "sidebench")
+        },
+        .Linux | .Wasm => {
+            if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+                return std.path.join_in(flavor, xdg, APP_ID)
+            }
+            if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+                return std.path.join_in(flavor, std.path.join_in(flavor, home, ".config"), APP_ID)
+            }
+            let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+            std.path.join_in(flavor, tmp, "sidebench")
+        },
+    }
+}

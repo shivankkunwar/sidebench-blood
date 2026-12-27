@@ -1,0 +1,104 @@
+namespace core
+
+test "list and search respect gitignore exclude nested ignores and negation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-files-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git/info"))?
+        std.sys.Fs.write(std.path.join(root, ".git/HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(root, ".git/info/exclude"), std.bytes.of_str("*.local\n"))?
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), std.bytes.of_str("ignored.txt\n*.log\n!keep.log\nbuild/\n"))?
+
+        std.sys.Fs.write(std.path.join(root, "ignored.txt"), std.bytes.of_str("needle hidden\n"))?
+        std.sys.Fs.write(std.path.join(root, "secret.local"), std.bytes.of_str("needle excluded\n"))?
+        std.sys.Fs.write(std.path.join(root, "debug.log"), std.bytes.of_str("needle log\n"))?
+        std.sys.Fs.write(std.path.join(root, "keep.log"), std.bytes.of_str("needle kept\n"))?
+        std.sys.Fs.write(std.path.join(root, ".env.example"), std.bytes.of_str("VISIBLE=1\n"))?
+        std.sys.Fs.write(std.path.join(root, "src.ts"), std.bytes.of_str("export const NEEDLE = 42;\n"))?
+
+        std.sys.Fs.make_dir_all(std.path.join(root, "build"))?
+        std.sys.Fs.write(std.path.join(root, "build/out.js"), std.bytes.of_str("needle build\n"))?
+
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.Fs.write(std.path.join(root, "sub/.gitignore"), std.bytes.of_str("skip.txt\n"))?
+        std.sys.Fs.write(std.path.join(root, "sub/skip.txt"), std.bytes.of_str("needle nested\n"))?
+        std.sys.Fs.write(std.path.join(root, "sub/ok.txt"), std.bytes.of_str("hello\n"))?
+
+        let files = list_files(root)?
+        assert files.contains("src.ts")
+        assert files.contains("keep.log")
+        assert files.contains(".env.example")
+        assert files.contains("sub/ok.txt")
+        assert !files.contains("ignored.txt")
+        assert !files.contains("secret.local")
+        assert !files.contains("debug.log")
+        assert !files.contains("build/out.js")
+        assert !files.contains("sub/skip.txt")
+        assert !files.contains(".git/HEAD")
+
+        let hits = search(root, "needle", 20u64)?
+        assert hits.len() == 2u64
+        let saw_src = false
+        let saw_keep = false
+        for h in hits {
+            if h.path == "src.ts" && h.line == 1u32 && h.col == 14u32 { saw_src = true }
+            if h.path == "keep.log" && h.line == 1u32 && h.col == 1u32 { saw_keep = true }
+        }
+        assert saw_src && saw_keep
+
+        // Empty query returns no hits, non-dir fails list_files
+        assert search(root, "   ", 10u64)?.len() == 0u64
+        let bad = try {
+            let _ = list_files(std.path.join(root, "does-not-exist"))?
+            false
+        } catch {
+            Fail { message } => message.starts_with("not a directory:"),
+        }
+        assert bad
+    }
+}
+
+test "search skips binary files and caps hits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-srch-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+
+        std.sys.Fs.write(std.path.join(root, "bin.dat"), [0u8, 110u8, 101u8, 101u8, 100u8, 108u8, 101u8])?
+        std.sys.Fs.write(std.path.join(root, "many.txt"), std.bytes.of_str("needle 1\nneedle 2\nneedle 3\nneedle 4\n"))?
+
+        let hits = search(root, "NEEDLE", 2u64)?
+        assert hits.len() == 2u64
+        assert hits[0u64].path == "many.txt"
+        assert hits[0u64].line == 1u32
+        assert hits[1u64].line == 2u32
+    }
+}
+
+test "discover_repos finds repos without descending into them or skipped dirs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-disc-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path().clone()
+
+        let code_dir = std.path.join(home, "code")
+        std.sys.Fs.make_dir_all(std.path.join(code_dir, "alpha/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(code_dir, "alpha/nested/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(code_dir, "group/beta/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(code_dir, "node_modules/dep/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(code_dir, ".hidden/gamma/.git"))?
+        std.sys.Fs.make_dir_all(std.path.join(code_dir, "plain/folder"))?
+
+        // Direct root walk (matching projects.rs test)
+        let direct = discover_repos_in([code_dir.clone()])
+        assert direct.len() == 2u64
+        assert normalize_slashes(std.path.relative(code_dir, direct[0u64])) == "alpha"
+        assert normalize_slashes(std.path.relative(code_dir, direct[1u64])) == "group/beta"
+
+        // Full default_roots + discover_repos from home
+        let from_home = discover_repos(home)
+        assert from_home == direct
+    }
+}

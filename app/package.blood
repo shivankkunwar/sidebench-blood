@@ -1,0 +1,24 @@
+/// Sidebench: split terminals for CLI agents plus a git review workbench, native on `pkg/ui`.
+Package {
+    name: "sidebench"
+    version: "0.2.0"
+    src: "."
+    entry: "sidebench.main"
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Env, .Fs, .Net, .Process] }
+        Dep { name: "code" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.terminal", caps: [.Clock, .Fs, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "ui.desktop", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "vt" }
+        Dep { name: "pty", allow_ffi: true }
+    ]
+    // Lets the terminal worker thread wake the window loop.
+    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    windows: Windows { product: "Sidebench", description: "Sidebench" }
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["app/*_tests.blood"] }
+        Batch { name: "app", include: ["app/*.blood"], exclude: ["app/*_tests.blood"] }
+    ]
+}

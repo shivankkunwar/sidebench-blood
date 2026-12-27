@@ -1,0 +1,769 @@
+namespace code
+
+/// Half-open line ranges in original (`a0..a1`) and modified (`b0..b1`) buffers.
+@derive(Copy, Eq, Show)
+pub struct Chunk {
+    pub a0: u32,
+    pub a1: u32,
+    pub b0: u32,
+    pub b1: u32,
+}
+
+/// Line-level diff between two buffers.
+pub struct Diff {
+    pub chunks: Vec<Chunk>,
+}
+
+/// Highlighted changed byte span on a single line.
+@derive(Copy, Eq)
+pub struct TextRange {
+    pub line: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// One visual row in a split or inline diff view.
+@derive(Copy, Eq, Show)
+pub enum Row {
+    Pair { a: u32, b: u32, changed: bool },
+    OnlyA { a: u32 },
+    OnlyB { b: u32 },
+    Fold { a0: u32, b0: u32, count: u32 },
+}
+
+priv const MYERS_MAX_D_SMALL: i32 = 1500i32
+priv const MYERS_MAX_D_LARGE: i32 = 1024i32
+priv const MYERS_STEP_BUDGET: i64 = 4_000_000i64
+priv const FOLD_MARGIN: u32 = 3u32
+priv const FOLD_MIN_SIZE: u32 = 4u32
+
+@derive(Copy, Eq)
+priv struct Snake {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+priv fn lines_equal(a: Buffer, b: Buffer, ha: [u64], hb: [u64], pre: u32, ia: u32, ib: u32) -> bool {
+    if ha[(ia - pre).to_u64()] != hb[(ib - pre).to_u64()] {
+        return false
+    }
+    a.line(ia) == b.line(ib)
+}
+
+/// Find the middle snake in `[a0..a1) x [b0..b1)` using linear-space Myers.
+/// Returns `.None` if edit distance exceeds `max_d` or work exceeds `budget`.
+priv fn find_middle_snake(
+    a: Buffer,
+    b: Buffer,
+    ha: [u64],
+    hb: [u64],
+    pre: u32,
+    a0: u32,
+    a1: u32,
+    b0: u32,
+    b1: u32,
+    mut vf: Vec<i32>,
+    mut vb: Vec<i32>,
+    offset: i32,
+    max_d: i32,
+    mut budget: i64,
+) -> Option<Snake> {
+    let n: i32 = (a1 - a0).to_i32()
+    let m: i32 = (b1 - b0).to_i32()
+    let delta: i32 = n - m
+    let odd: bool = (delta & 1i32) != 0i32
+    let half: i32 = (n + m + 1i32) / 2i32
+    let d_limit: i32 = if half < max_d { half } else { max_d }
+
+    vf[(offset + 1i32).to_u64()] = 0i32
+    vb[(offset - 1i32).to_u64()] = n
+
+    let d: i32 = 0i32
+    while d <= d_limit {
+        budget -= (2i32 * d + 1i32).to_i64() * 2i64
+        if budget < 0i64 { return .None }
+
+        // Forward step from (0, 0)
+        let k: i32 = -d
+        while k <= d {
+            let x: i32 = if k == -d || (k != d && vf[(k - 1i32 + offset).to_u64()] < vf[(k + 1i32 + offset).to_u64()]) {
+                vf[(k + 1i32 + offset).to_u64()]
+            } else {
+                vf[(k - 1i32 + offset).to_u64()] + 1i32
+            }
+            let y: i32 = x - k
+            let x0: i32 = x
+            let y0: i32 = y
+            while x < n && y < m && lines_equal(a, b, ha, hb, pre, a0 + x.to_u32(), b0 + y.to_u32()) {
+                x += 1i32
+                y += 1i32
+            }
+            vf[(k + offset).to_u64()] = x
+            if odd {
+                let c: i32 = k - delta
+                if c >= -(d - 1i32) && c <= d - 1i32 && x >= vb[(c + offset).to_u64()] {
+                    return .Some(Snake { x0, y0, x1: x, y1: y })
+                }
+            }
+            k += 2i32
+        }
+
+        // Backward step from (n, m)
+        let c: i32 = -d
+        while c <= d {
+            let x: i32 = if c == d || (c != -d && vb[(c - 1i32 + offset).to_u64()] < vb[(c + 1i32 + offset).to_u64()]) {
+                vb[(c - 1i32 + offset).to_u64()]
+            } else {
+                vb[(c + 1i32 + offset).to_u64()] - 1i32
+            }
+            let k_b: i32 = c + delta
+            let y: i32 = x - k_b
+            let x1: i32 = x
+            let y1: i32 = y
+            while x > 0i32 && y > 0i32 && lines_equal(a, b, ha, hb, pre, a0 + (x - 1i32).to_u32(), b0 + (y - 1i32).to_u32()) {
+                x -= 1i32
+                y -= 1i32
+            }
+            vb[(c + offset).to_u64()] = x
+            if !odd && k_b >= -d && k_b <= d && vf[(k_b + offset).to_u64()] >= x {
+                return .Some(Snake { x0: x, y0: y, x1, y1 })
+            }
+            c += 2i32
+        }
+
+        d += 1i32
+    }
+    .None
+}
+
+priv fn push_or_merge_chunk(mut out: Vec<Chunk>, c: Chunk) {
+    if c.a0 == c.a1 && c.b0 == c.b1 { return }
+    if !out.is_empty() {
+        let last_i: u64 = out.len() - 1u64
+        let prev: Chunk = out[last_i]
+        if prev.a1 == c.a0 && prev.b1 == c.b0 {
+            out[last_i] = Chunk { a0: prev.a0, a1: c.a1, b0: prev.b0, b1: c.b1 }
+            return
+        }
+    }
+    out.push(c)
+}
+
+priv fn myers_divide(
+    a: Buffer,
+    b: Buffer,
+    ha: [u64],
+    hb: [u64],
+    pre: u32,
+    a0_in: u32,
+    a1_in: u32,
+    b0_in: u32,
+    b1_in: u32,
+    mut vf: Vec<i32>,
+    mut vb: Vec<i32>,
+    offset: i32,
+    max_d: i32,
+    mut budget: i64,
+    mut out: Vec<Chunk>,
+) {
+    // Trim common prefix and suffix on this subproblem.
+    let a0: u32 = a0_in
+    let a1: u32 = a1_in
+    let b0: u32 = b0_in
+    let b1: u32 = b1_in
+    while a0 < a1 && b0 < b1 && lines_equal(a, b, ha, hb, pre, a0, b0) {
+        a0 += 1u32
+        b0 += 1u32
+    }
+    while a0 < a1 && b0 < b1 && lines_equal(a, b, ha, hb, pre, a1 - 1u32, b1 - 1u32) {
+        a1 -= 1u32
+        b1 -= 1u32
+    }
+    if a0 == a1 && b0 == b1 { return }
+    if a0 == a1 || b0 == b1 {
+        push_or_merge_chunk(mut out, Chunk { a0, a1, b0, b1 })
+        return
+    }
+
+    match find_middle_snake(a, b, ha, hb, pre, a0, a1, b0, b1, mut vf, mut vb, offset, max_d, mut budget) {
+        .Some(sn) => {
+            myers_divide(
+                a, b, ha, hb, pre,
+                a0, a0 + sn.x0.to_u32(), b0, b0 + sn.y0.to_u32(),
+                mut vf, mut vb, offset, max_d, mut budget, mut out,
+            )
+            myers_divide(
+                a, b, ha, hb, pre,
+                a0 + sn.x1.to_u32(), a1, b0 + sn.y1.to_u32(), b1,
+                mut vf, mut vb, offset, max_d, mut budget, mut out,
+            )
+        },
+        .None => {
+            // Budget or edit-distance cap reached: fall back to one chunk for this region.
+            push_or_merge_chunk(mut out, Chunk { a0, a1, b0, b1 })
+        },
+    }
+}
+
+pub fn Diff.compute(a: Buffer, b: Buffer) -> Diff {
+    let na: u32 = a.line_count()
+    let nb: u32 = b.line_count()
+
+    let pre: u32 = 0u32
+    let min_n: u32 = if na < nb { na } else { nb }
+    while pre < min_n && a.line(pre) == b.line(pre) {
+        pre += 1u32
+    }
+    let suf: u32 = 0u32
+    while pre + suf < min_n && a.line(na - 1u32 - suf) == b.line(nb - 1u32 - suf) {
+        suf += 1u32
+    }
+
+    let a1: u32 = na - suf
+    let b1: u32 = nb - suf
+    if pre == a1 && pre == b1 {
+        return Diff { chunks: [] }
+    }
+    if pre == a1 || pre == b1 {
+        return Diff { chunks: [Chunk { a0: pre, a1, b0: pre, b1 }] }
+    }
+
+    // Hash the trimmed middle lines once for fast O(1) Myers comparison.
+    let len_a: u64 = (a1 - pre).to_u64()
+    let len_b: u64 = (b1 - pre).to_u64()
+    let ha: Vec<u64> = Vec.with_capacity<u64>(len_a)
+    let i: u32 = pre
+    while i < a1 {
+        let bytes: [u8] = a.line(i)
+        ha.push(std.hash.wyhash(bytes, 0u64))
+        i += 1u32
+    }
+    let hb: Vec<u64> = Vec.with_capacity<u64>(len_b)
+    let j: u32 = pre
+    while j < b1 {
+        let bytes: [u8] = b.line(j)
+        hb.push(std.hash.wyhash(bytes, 0u64))
+        j += 1u32
+    }
+
+    let max_d: i32 = if len_a + len_b <= 4000u64 { MYERS_MAX_D_SMALL } else { MYERS_MAX_D_LARGE }
+    let offset: i32 = max_d + 1i32
+    let v_len: u64 = (2i32 * max_d + 3i32).to_u64()
+    let vf: Vec<i32> = Vec.filled<i32>(v_len, 0i32)
+    let vb: Vec<i32> = Vec.filled<i32>(v_len, 0i32)
+    let budget: i64 = MYERS_STEP_BUDGET
+    let chunks: Vec<Chunk> = []
+
+    myers_divide(
+        a, b, ha.view_of(), hb.view_of(), pre,
+        pre, a1, pre, b1,
+        mut vf, mut vb, offset, max_d, mut budget, mut chunks,
+    )
+    Diff { chunks: move chunks }
+}
+
+// --- Word-level diff inside a chunk (`changed_text`) ---
+
+@derive(Copy, Eq)
+priv struct DiffTok {
+    line: u32,
+    start: u32,
+    end: u32,
+    hash: u64,
+    is_nl: bool,
+}
+
+priv fn tokenize_lines(buf: Buffer, l0: u32, l1: u32, max_toks: u64, mut out: Vec<DiffTok>) -> bool {
+    let li: u32 = l0
+    while li < l1 {
+        if li > l0 {
+            if out.len() >= max_toks { return false }
+            out.push(DiffTok { line: li - 1u32, start: 0u32, end: 0u32, hash: 0x0A0A_0A0Au64, is_nl: true })
+        }
+        let ln: view str = buf.line(li)
+        let bytes: [u8] = ln
+        let n: u64 = bytes.len
+        let p: u64 = 0u64
+        while p < n {
+            if out.len() >= max_toks { return false }
+            let start: u64 = p
+            let b0: u8 = bytes[p]
+            if b0 == 32u8 || b0 == 9u8 {
+                while p < n && (bytes[p] == 32u8 || bytes[p] == 9u8) { p += 1u64 }
+            } else if std.text.is_ascii_alnum(b0) || b0 == 95u8 {
+                while p < n && (std.text.is_ascii_alnum(bytes[p]) || bytes[p] == 95u8) { p += 1u64 }
+            } else if b0 < 128u8 {
+                p += 1u64
+            } else {
+                p = std.text.next_grapheme(ln, p)
+            }
+            let slice_b: [u8] = ln[start..p]
+            let h: u64 = std.hash.wyhash(slice_b, 0x1234u64)
+            out.push(DiffTok { line: li, start: start.to_u32(), end: p.to_u32(), hash: h, is_nl: false })
+        }
+        li += 1u32
+    }
+    true
+}
+
+priv fn tok_equal(a: Buffer, b: Buffer, ta: DiffTok, tb: DiffTok) -> bool {
+    if ta.is_nl != tb.is_nl { return false }
+    if ta.is_nl { return true }
+    if ta.hash != tb.hash { return false }
+    if (ta.end - ta.start) != (tb.end - tb.start) { return false }
+    let sa: view str = a.line(ta.line)
+    let sb: view str = b.line(tb.line)
+    sa[ta.start.to_u64()..ta.end.to_u64()] == sb[tb.start.to_u64()..tb.end.to_u64()]
+}
+
+priv fn push_text_range(mut out: Vec<TextRange>, r: TextRange) {
+    if r.start >= r.end { return }
+    if !out.is_empty() {
+        let last_i: u64 = out.len() - 1u64
+        let prev: TextRange = out[last_i]
+        if prev.line == r.line && prev.end == r.start {
+            out[last_i] = TextRange { line: prev.line, start: prev.start, end: r.end }
+            return
+        }
+    }
+    out.push(r)
+}
+
+priv fn emit_tok_ranges(toks: [DiffTok], i0: u32, i1: u32, mut out: Vec<TextRange>) {
+    let i: u32 = i0
+    while i < i1 {
+        let t: DiffTok = toks[i.to_u64()]
+        if !t.is_nl {
+            push_text_range(mut out, TextRange { line: t.line, start: t.start, end: t.end })
+        }
+        i += 1u32
+    }
+}
+
+priv fn tok_find_snake(
+    a: Buffer,
+    b: Buffer,
+    ta: [DiffTok],
+    tb: [DiffTok],
+    a0: u32,
+    a1: u32,
+    b0: u32,
+    b1: u32,
+    mut vf: Vec<i32>,
+    mut vb: Vec<i32>,
+    offset: i32,
+    max_d: i32,
+) -> Option<Snake> {
+    let n: i32 = (a1 - a0).to_i32()
+    let m: i32 = (b1 - b0).to_i32()
+    let delta: i32 = n - m
+    let odd: bool = (delta & 1i32) != 0i32
+    let half: i32 = (n + m + 1i32) / 2i32
+    let d_limit: i32 = if half < max_d { half } else { max_d }
+
+    vf[(offset + 1i32).to_u64()] = 0i32
+    vb[(offset - 1i32).to_u64()] = n
+
+    let d: i32 = 0i32
+    while d <= d_limit {
+        let k: i32 = -d
+        while k <= d {
+            let x: i32 = if k == -d || (k != d && vf[(k - 1i32 + offset).to_u64()] < vf[(k + 1i32 + offset).to_u64()]) {
+                vf[(k + 1i32 + offset).to_u64()]
+            } else {
+                vf[(k - 1i32 + offset).to_u64()] + 1i32
+            }
+            let y: i32 = x - k
+            let x0: i32 = x
+            let y0: i32 = y
+            while x < n && y < m && tok_equal(a, b, ta[(a0 + x.to_u32()).to_u64()], tb[(b0 + y.to_u32()).to_u64()]) {
+                x += 1i32
+                y += 1i32
+            }
+            vf[(k + offset).to_u64()] = x
+            if odd {
+                let c: i32 = k - delta
+                if c >= -(d - 1i32) && c <= d - 1i32 && x >= vb[(c + offset).to_u64()] {
+                    return .Some(Snake { x0, y0, x1: x, y1: y })
+                }
+            }
+            k += 2i32
+        }
+
+        let c: i32 = -d
+        while c <= d {
+            let x: i32 = if c == d || (c != -d && vb[(c - 1i32 + offset).to_u64()] < vb[(c + 1i32 + offset).to_u64()]) {
+                vb[(c - 1i32 + offset).to_u64()]
+            } else {
+                vb[(c + 1i32 + offset).to_u64()] - 1i32
+            }
+            let k_b: i32 = c + delta
+            let y: i32 = x - k_b
+            let x1: i32 = x
+            let y1: i32 = y
+            while x > 0i32 && y > 0i32 && tok_equal(a, b, ta[(a0 + (x - 1i32).to_u32()).to_u64()], tb[(b0 + (y - 1i32).to_u32()).to_u64()]) {
+                x -= 1i32
+                y -= 1i32
+            }
+            vb[(c + offset).to_u64()] = x
+            if !odd && k_b >= -d && k_b <= d && vf[(k_b + offset).to_u64()] >= x {
+                return .Some(Snake { x0: x, y0: y, x1, y1 })
+            }
+            c += 2i32
+        }
+        d += 1i32
+    }
+    .None
+}
+
+priv fn tok_diff_divide(
+    a: Buffer,
+    b: Buffer,
+    ta: [DiffTok],
+    tb: [DiffTok],
+    a0_in: u32,
+    a1_in: u32,
+    b0_in: u32,
+    b1_in: u32,
+    mut vf: Vec<i32>,
+    mut vb: Vec<i32>,
+    offset: i32,
+    max_d: i32,
+    mut out_a: Vec<TextRange>,
+    mut out_b: Vec<TextRange>,
+) {
+    let a0: u32 = a0_in
+    let a1: u32 = a1_in
+    let b0: u32 = b0_in
+    let b1: u32 = b1_in
+    while a0 < a1 && b0 < b1 && tok_equal(a, b, ta[a0.to_u64()], tb[b0.to_u64()]) {
+        a0 += 1u32
+        b0 += 1u32
+    }
+    while a0 < a1 && b0 < b1 && tok_equal(a, b, ta[(a1 - 1u32).to_u64()], tb[(b1 - 1u32).to_u64()]) {
+        a1 -= 1u32
+        b1 -= 1u32
+    }
+    if a0 == a1 && b0 == b1 { return }
+    if a0 == a1 {
+        emit_tok_ranges(tb, b0, b1, mut out_b)
+        return
+    }
+    if b0 == b1 {
+        emit_tok_ranges(ta, a0, a1, mut out_a)
+        return
+    }
+    match tok_find_snake(a, b, ta, tb, a0, a1, b0, b1, mut vf, mut vb, offset, max_d) {
+        .Some(sn) => {
+            tok_diff_divide(a, b, ta, tb, a0, a0 + sn.x0.to_u32(), b0, b0 + sn.y0.to_u32(), mut vf, mut vb, offset, max_d, mut out_a, mut out_b)
+            tok_diff_divide(a, b, ta, tb, a0 + sn.x1.to_u32(), a1, b0 + sn.y1.to_u32(), b1, mut vf, mut vb, offset, max_d, mut out_a, mut out_b)
+        },
+        .None => {
+            emit_tok_ranges(ta, a0, a1, mut out_a)
+            emit_tok_ranges(tb, b0, b1, mut out_b)
+        },
+    }
+}
+
+pub fn changed_text(a: Buffer, b: Buffer, c: Chunk, mut out_a: Vec<TextRange>, mut out_b: Vec<TextRange>) {
+    out_a.clear()
+    out_b.clear()
+    if c.a0 >= c.a1 || c.b0 >= c.b1 { return }
+    let max_toks: u64 = 2000u64
+    let ta: Vec<DiffTok> = []
+    let tb: Vec<DiffTok> = []
+    if !tokenize_lines(a, c.a0, c.a1, max_toks, mut ta) || !tokenize_lines(b, c.b0, c.b1, max_toks, mut tb) {
+        // Huge chunk: fall back to highlighting each changed line fully.
+        let i: u32 = c.a0
+        while i < c.a1 {
+            let n: u32 = a.line(i).len().to_u32()
+            if n > 0u32 { out_a.push(TextRange { line: i, start: 0u32, end: n }) }
+            i += 1u32
+        }
+        let j: u32 = c.b0
+        while j < c.b1 {
+            let n: u32 = b.line(j).len().to_u32()
+            if n > 0u32 { out_b.push(TextRange { line: j, start: 0u32, end: n }) }
+            j += 1u32
+        }
+        return
+    }
+    let max_d: i32 = 256i32
+    let offset: i32 = max_d + 1i32
+    let v_len: u64 = (2i32 * max_d + 3i32).to_u64()
+    let vf: Vec<i32> = Vec.filled<i32>(v_len, 0i32)
+    let vb: Vec<i32> = Vec.filled<i32>(v_len, 0i32)
+    tok_diff_divide(
+        a, b, ta.view_of(), tb.view_of(),
+        0u32, ta.len().to_u32(), 0u32, tb.len().to_u32(),
+        mut vf, mut vb, offset, max_d, mut out_a, mut out_b,
+    )
+}
+
+// --- Row projection (`split_rows`, `inline_rows`) ---
+
+priv fn contains_u32(xs: [u32], val: u32) -> bool {
+    for x in xs {
+        if x == val { return true }
+    }
+    false
+}
+
+priv fn emit_unchanged_run(
+    ua: u32,
+    ub: u32,
+    len: u32,
+    top_margin: u32,
+    bot_margin: u32,
+    collapse: bool,
+    opened: [u32],
+    mut out: Vec<Row>,
+) {
+    if len == 0u32 { return }
+    let can_fold: bool = collapse && len >= top_margin + bot_margin + FOLD_MIN_SIZE
+    if can_fold {
+        let fold_a0: u32 = ua + top_margin
+        let fold_b0: u32 = ub + top_margin
+        let fold_count: u32 = len - top_margin - bot_margin
+        if !contains_u32(opened, fold_b0) {
+            let i: u32 = 0u32
+            while i < top_margin {
+                out.push(.Pair { a: ua + i, b: ub + i, changed: false })
+                i += 1u32
+            }
+            out.push(.Fold { a0: fold_a0, b0: fold_b0, count: fold_count })
+            let j: u32 = len - bot_margin
+            while j < len {
+                out.push(.Pair { a: ua + j, b: ub + j, changed: false })
+                j += 1u32
+            }
+            return
+        }
+    }
+    let i: u32 = 0u32
+    while i < len {
+        out.push(.Pair { a: ua + i, b: ub + i, changed: false })
+        i += 1u32
+    }
+}
+
+pub fn split_rows(d: Diff, a_lines: u32, b_lines: u32, collapse: bool, opened: [u32], mut out: Vec<Row>) {
+    out.clear()
+    if d.chunks.is_empty() {
+        let n: u32 = if a_lines < b_lines { a_lines } else { b_lines }
+        let i: u32 = 0u32
+        while i < n {
+            out.push(.Pair { a: i, b: i, changed: false })
+            i += 1u32
+        }
+        return
+    }
+    let cur_a: u32 = 0u32
+    let cur_b: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < d.chunks.len() {
+        let c: Chunk = d.chunks[ci]
+        let gap: u32 = if c.a0 >= cur_a { c.a0 - cur_a } else { 0u32 }
+        let top_m: u32 = if ci == 0u64 { 0u32 } else { FOLD_MARGIN }
+        emit_unchanged_run(cur_a, cur_b, gap, top_m, FOLD_MARGIN, collapse, opened, mut out)
+
+        let na: u32 = c.a1 - c.a0
+        let nb: u32 = c.b1 - c.b0
+        let shared: u32 = if na < nb { na } else { nb }
+        let k: u32 = 0u32
+        while k < shared {
+            out.push(.Pair { a: c.a0 + k, b: c.b0 + k, changed: true })
+            k += 1u32
+        }
+        while k < na {
+            out.push(.OnlyA { a: c.a0 + k })
+            k += 1u32
+        }
+        let kb: u32 = shared
+        while kb < nb {
+            out.push(.OnlyB { b: c.b0 + kb })
+            kb += 1u32
+        }
+        cur_a = c.a1
+        cur_b = c.b1
+        ci += 1u64
+    }
+    let tail_a: u32 = if a_lines > cur_a { a_lines - cur_a } else { 0u32 }
+    let tail_b: u32 = if b_lines > cur_b { b_lines - cur_b } else { 0u32 }
+    let tail: u32 = if tail_a < tail_b { tail_a } else { tail_b }
+    emit_unchanged_run(cur_a, cur_b, tail, FOLD_MARGIN, 0u32, collapse, opened, mut out)
+}
+
+pub fn inline_rows(d: Diff, a_lines: u32, b_lines: u32, collapse: bool, opened: [u32], mut out: Vec<Row>) {
+    out.clear()
+    if d.chunks.is_empty() {
+        let n: u32 = if a_lines < b_lines { a_lines } else { b_lines }
+        let i: u32 = 0u32
+        while i < n {
+            out.push(.Pair { a: i, b: i, changed: false })
+            i += 1u32
+        }
+        return
+    }
+    let cur_a: u32 = 0u32
+    let cur_b: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < d.chunks.len() {
+        let c: Chunk = d.chunks[ci]
+        let gap: u32 = if c.a0 >= cur_a { c.a0 - cur_a } else { 0u32 }
+        let top_m: u32 = if ci == 0u64 { 0u32 } else { FOLD_MARGIN }
+        emit_unchanged_run(cur_a, cur_b, gap, top_m, FOLD_MARGIN, collapse, opened, mut out)
+
+        let ia: u32 = c.a0
+        while ia < c.a1 {
+            out.push(.OnlyA { a: ia })
+            ia += 1u32
+        }
+        let ib: u32 = c.b0
+        while ib < c.b1 {
+            out.push(.OnlyB { b: ib })
+            ib += 1u32
+        }
+        cur_a = c.a1
+        cur_b = c.b1
+        ci += 1u64
+    }
+    let tail_a: u32 = if a_lines > cur_a { a_lines - cur_a } else { 0u32 }
+    let tail_b: u32 = if b_lines > cur_b { b_lines - cur_b } else { 0u32 }
+    let tail: u32 = if tail_a < tail_b { tail_a } else { tail_b }
+    emit_unchanged_run(cur_a, cur_b, tail, FOLD_MARGIN, 0u32, collapse, opened, mut out)
+}
+
+pub fn next_chunk(d: Diff, line_b: u32, backwards: bool) -> Option<u32> {
+    if d.chunks.is_empty() { return .None }
+    let n: u64 = d.chunks.len()
+    if !backwards {
+        let i: u64 = 0u64
+        while i < n {
+            if d.chunks[i].b0 > line_b {
+                return .Some(i.to_u32())
+            }
+            i += 1u64
+        }
+        return .Some(0u32)
+    }
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if d.chunks[i].b0 < line_b {
+            return .Some(i.to_u32())
+        }
+    }
+    .Some((n - 1u64).to_u32())
+}
+
+pub fn stage_chunk_text(a: Buffer, b: Buffer, d: Diff, caret_line_b: u32) -> Option<str> {
+    if d.chunks.is_empty() { return .None }
+    let chosen: Chunk = d.chunks[0u64]
+    for c in d.chunks {
+        let inside: bool = if c.b0 < c.b1 {
+            caret_line_b >= c.b0 && caret_line_b < c.b1
+        } else {
+            caret_line_b == c.b0
+        }
+        if inside {
+            chosen = c
+            break
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first_line: bool = true
+    let i: u32 = 0u32
+    while i < chosen.a0 {
+        if !first_line { out.push_byte(10u8) }
+        out.push_str(a.line(i))
+        first_line = false
+        i += 1u32
+    }
+    let j: u32 = chosen.b0
+    while j < chosen.b1 {
+        if !first_line { out.push_byte(10u8) }
+        out.push_str(b.line(j))
+        first_line = false
+        j += 1u32
+    }
+    let k: u32 = chosen.a1
+    let a_lc: u32 = a.line_count()
+    while k < a_lc {
+        if !first_line { out.push_byte(10u8) }
+        out.push_str(a.line(k))
+        first_line = false
+        k += 1u32
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn join_buffer_lines(buf: Buffer, l0: u32, l1: u32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u32 = l0
+    while i < l1 {
+        if i > l0 { out.push_byte(10u8) }
+        out.push_str(buf.line(i))
+        i += 1u32
+    }
+    out.to_str() ?? ""
+}
+
+pub fn revert_chunk(a: Buffer, mut b: Buffer, c: Chunk) {
+    if c.a0 == c.a1 && c.b0 == c.b1 { return }
+    let b_lc: u32 = b.line_count()
+
+    if c.b0 == c.b1 {
+        // Pure deletion in b: re-insert a's lines at c.b0.
+        let a_txt: str = join_buffer_lines(a, c.a0, c.a1)
+        if c.b0 < b_lc {
+            let ins: str = std.text.with_capacity(a_txt.len() + 1u64)
+            ins.push(a_txt)
+            ins.push_byte(10u8)
+            let p: Pos = Pos { line: c.b0, col: 0u32 }
+            let _ = b.replace_range(p, p, ins)
+        } else {
+            let prev: u32 = b_lc - 1u32
+            let p: Pos = Pos { line: prev, col: b.line(prev).len().to_u32() }
+            let ins: str = std.text.with_capacity(a_txt.len() + 1u64)
+            ins.push_byte(10u8)
+            ins.push(a_txt)
+            let _ = b.replace_range(p, p, ins)
+        }
+        return
+    }
+
+    if c.a0 == c.a1 {
+        // Pure insertion in b: delete lines c.b0..c.b1 from b.
+        if c.b1 < b_lc {
+            let _ = b.replace_range(Pos { line: c.b0, col: 0u32 }, Pos { line: c.b1, col: 0u32 }, "")
+        } else if c.b0 > 0u32 {
+            let prev: u32 = c.b0 - 1u32
+            let last: u32 = c.b1 - 1u32
+            let _ = b.replace_range(
+                Pos { line: prev, col: b.line(prev).len().to_u32() },
+                Pos { line: last, col: b.line(last).len().to_u32() },
+                "",
+            )
+        } else {
+            let last: u32 = b_lc - 1u32
+            let _ = b.replace_range(
+                Pos { line: 0u32, col: 0u32 },
+                Pos { line: last, col: b.line(last).len().to_u32() },
+                "",
+            )
+        }
+        return
+    }
+
+    // Replacement chunk: copy a[c.a0..c.a1] over b[c.b0..c.b1].
+    let a_txt: str = join_buffer_lines(a, c.a0, c.a1)
+    let last_b: u32 = c.b1 - 1u32
+    let _ = b.replace_range(
+        Pos { line: c.b0, col: 0u32 },
+        Pos { line: last_b, col: b.line(last_b).len().to_u32() },
+        a_txt,
+    )
+}

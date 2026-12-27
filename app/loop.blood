@@ -1,0 +1,376 @@
+/// The running program: one window, one thread for the shells, a few threads for git and files.
+/// The window thread only handles input and draws; it never waits for a process or the disk.
+namespace sidebench
+
+/// Shortest time between two frames caused by shell output.
+const FRAME_NS: u64 = 8_000_000
+const IDLE_MS: u64 = 1000
+const EVENTS: u64 = 64
+const FACE_MONO: u8 = ui.FACE_USER + 4u8
+const FACE_ICON: u8 = ui.FACE_USER + 3u8
+
+
+struct Ask { space: u32, tag: Tag, cwd: str, job: core.Job }
+struct Reply { space: u32, tag: Tag, cwd: str, done: core.Done }
+
+pub struct Options {
+    headless: bool
+    w: f32
+    h: f32
+    /// Folder for layout and settings.
+    dir: str
+    /// Steps to run by itself, for tests.
+    script: Option<str>
+    folder: Option<str>
+}
+
+struct Run {
+    sh: ui.Window
+    scene: ui.Scene<u64>
+    desk: Desk
+    opt: Options
+    launch: Launch
+    drawn_at: u64
+    drawn: bool
+    shown: bool
+    ime: ui.Rect
+    metrics: str
+    metrics_path: str
+}
+
+fn bind_fonts(mut sh: ui.Window, dir: str, headless: bool) -> (TermFont, Gauge) needs { ui.WindowHost, std.sys.Fs } {
+    let family = ""
+    for f in ["Cascadia Mono", "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono"] {
+        if sh.font(FACE_MONO, f, 0u8) { family = f.clone(); break }
+    }
+    let base = if family.is_empty() { ui.FACE_MONO } else { FACE_MONO }
+    let bold = if !family.is_empty() && sh.font(ui.FACE_USER, family, 3u8) { ui.FACE_USER } else { base }
+    let italic = if style(mut sh, ui.FACE_USER + 1u8, ["Cascadia-Mono-Italic", "CascadiaMono-Italic", "Consolas-Italic", "SFMono-RegularItalic", "Menlo-Italic", "DejaVuSansMono-Oblique"]) { ui.FACE_USER + 1u8 } else { base }
+    let both = if style(mut sh, ui.FACE_USER + 2u8, ["Cascadia-Mono-Bold-Italic", "CascadiaMono-BoldItalic", "Consolas-BoldItalic", "SFMono-BoldItalic", "Menlo-BoldItalic", "DejaVuSansMono-BoldOblique"]) { ui.FACE_USER + 2u8 } else { bold }
+    // The icons are a small font inside the program; the host loads fonts from files.
+    let path = std.path.join_in(std.path.host_flavor(), dir, "icons-${ICON_FONT.len()}.ttf")
+    if !is_file(path) {
+        try { std.sys.Fs.write_atomic(path, std.enc.base64_decode_vec(std.bytes.of_str(ICON_FONT).view_of(), .Standard)?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => {} }
+    }
+    let icons = if sh.font(FACE_ICON, path, 0u8) { FACE_ICON } else { ui.FACE_REGULAR }
+    (TermFont { m: cell_metrics(sh, base, headless), face: base, bold, italic, bold_italic: both }, Gauge.measured(sh, base, icons))
+}
+
+fn style(mut sh: ui.Window, slot: u8, names: [str]) -> bool needs { ui.WindowHost } {
+    for n in names { if sh.font(slot, n, 0u8) { return true } }
+    false
+}
+
+fn window_scale(sh: ui.Window, headless: bool) -> f32 needs { ui.WindowHost } {
+    if headless { return 2.0 }
+    let s = match sh.window_display() { .Some(d) => d.scale, .None => 1.0 }
+    let u = sh.ui_scale()
+    let total = (if std.f32.is_finite(s) && s > 0.0 { s } else { 1.0 }) * (if std.f32.is_finite(u) && u > 0.0 { u } else { 1.0 })
+    if std.f32.is_finite(total) { total } else { 1.0 }
+}
+
+fn cell_metrics(sh: ui.Window, face: u8, headless: bool) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let base = ui.terminal.CellMetrics.default_mono()
+    let m = ui.terminal.CellMetrics { pad_x: PAD_X, pad_y: PAD_Y, scale_factor: window_scale(sh, headless), ..base }
+    let w = sh.measure_text("MMMMMMMMMM", TERM_SIZE, face, "") / 10.0
+    if std.f32.is_finite(w) && w > 2.0 { m.cell_w = w }
+    if sh.font_metrics(TERM_SIZE, face) is .Some(f) { if f.valid() { m.ascent = f.ascent; m.descent = f.descent } }
+    m.cell_h = snap(TERM_SIZE * TERM_LINE)
+    m
+}
+
+/// Run until the window closes. Returns the exit code.
+pub fn run(move opt: Options) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, HostPost, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.Log }
+{
+    let began = std.sys.Clock.now()
+    let flavor = std.path.host_flavor()
+    let home = match std.sys.Env.var_non_empty("USERPROFILE") { .Some(h) => h, .None => std.sys.Env.var("HOME") ?? "" }
+    if !on_windows() { home = std.sys.Env.var("HOME") ?? "/" }
+    try { std.sys.Fs.make_dir_all(opt.dir)? } catch { std.sys.IoError { .. } => {} }
+    let layout_path = std.path.join_in(flavor, opt.dir, "layout.json")
+    let lay = core.load_layout(layout_path, opt.folder ?? home)
+    if opt.folder is .Some(f) { show_folder(mut lay, f) }
+    let prefs = core.Prefs.load(std.path.join_in(flavor, opt.dir, "prefs.json"))
+    let mode = if opt.headless { ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x } } else {
+        ui.SurfaceMode.Standard { start_hidden: true, unified_toolbar: false, tabbed: false, min_w_pt: 820.0, min_h_pt: 540.0 }
+    }
+    let sh = ui.Window.open(opt.w, opt.h, "Sidebench", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() { complain("cannot open a window"); return 2u8 }
+    let (font, gauge) = bind_fonts(mut sh, opt.dir, opt.headless)
+    let scene = ui.Scene.open<u64>(4096u64, opt.w, opt.h)
+    let app = App.new(move lay, move prefs, font)
+    app.w = opt.w
+    app.h = opt.h
+    app.home = home.clone()
+    app.now = began
+    app.limits = ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))
+    let r = Run {
+        sh: move sh, scene: move scene, desk: Desk.new(move app, move gauge), opt: move opt, launch: default_shell(), drawn_at: 0u64, drawn: false, shown: false,
+        ime: ui.Rect.zero(), metrics: "", metrics_path: std.sys.Env.var("SIDEBENCH_METRICS_FILE") ?? "",
+    }
+    let poll = try {
+        let p = std.sys.Poll.open()?
+        let w = try { Option<std.sys.Waker>.Some(p.waker(MUX_WAKER_TOKEN)?) } catch { std.sys.IoError { .. } => .None }
+        match move w {
+            .Some(k) => Option<(std.sys.Poller, std.sys.Waker)>.Some((move p, move k)),
+            .None => { close_poller(mut p); Option<(std.sys.Poller, std.sys.Waker)>.None }
+        }
+    } catch { std.sys.IoError { .. } => .None }
+    let rc = 3u8
+    if move poll is .Some((poller, waker)) {
+        let shared = mux_new_shared(move poller, r.sh.host_handle())
+        defer std.sys.Waker.release(move waker)
+        let asks = std.sync.Channel.unbounded<Ask>()
+        let replies = std.sync.Channel.unbounded<Reply>()
+        let me = std.perf.thread_id()
+        let host = r.sh.host_handle()
+        scope {
+            let shells = fork { mux_worker_main(me, shared.share()) }
+            // Four, so a slow push and a long search never hold up a status.
+            let w1 = fork { work(host, asks, replies) }
+            let w2 = fork { work(host, asks, replies) }
+            let w3 = fork { work(host, asks, replies) }
+            let w4 = fork { work(host, asks, replies) }
+            if mux_is_inline_fallback(shared) { complain("this machine gives the program only one thread; set BLOOD_THREADS=4") }
+            else { rc = r.main_loop(shared, waker, asks, replies, began) }
+            asks.close()
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+            std.tasks.Task.join_ok(move w3)
+            std.tasks.Task.join_ok(move w4)
+            mux_signal_shutdown(shared, waker)
+            std.tasks.Task.join_ok(move shells)
+        }
+        asks.release()
+        replies.release()
+        mux_release_shared(move shared)
+    } else { complain("cannot start the terminal thread") }
+    let Run { sh, scene, desk, .. } = move r
+    let Desk { app, .. } = move desk
+    let App { lay, prefs, terms, lay_dirty, .. } = move app
+    if lay_dirty { save(layout_path, lay) }
+    try { prefs.save_if_dirty()? } catch { core.Fail { .. } => {} }
+    for i in 0u64..terms.len() { terms[i].st.release_gpu_media(mut sh) }
+    scene.close()
+    sh.close()
+    rc
+}
+
+/// The folder from the command line: go to its space, or make one.
+fn show_folder(mut lay: core.Layout, dir: str) {
+    let op = core.LayoutOp.AddSpace { name: "", cwd: dir.clone() }
+    for s in lay.spaces { if same_path(s.cwd, dir) { op = .SwitchSpace { id: s.id } } }
+    try { lay.apply(move op)? } catch { core.Fail { .. } => {} }
+}
+
+fn complain(why: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("sidebench: ${why}") }
+
+fn print_out(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())? } catch { std.sys.IoError { .. } => {} } }
+
+fn save(path: str, lay: core.Layout) needs { std.sys.Fs } { try { core.save_layout(path, lay)? } catch { core.Fail { .. } => {} } }
+
+/// A job thread: git, files and searches, one after another.
+fn work(host: u64, asks: std.sync.Channel<Ask>, replies: std.sync.Channel<Reply>) needs { std.sys.Fs, std.sys.Process, std.sys.Net, HostPost } {
+    loop {
+        let ask = try { asks.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let Ask { space, tag, cwd, job } = move ask
+        let done = core.run_job(cwd, move job)
+        let _ = replies.send(Reply { space, tag: move tag, cwd: move cwd, done: move done })
+        let _ = wake_ui(host)
+    }
+}
+
+fn Run.main_loop(mut r: Run, shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShared>>>, waker: std.sys.Waker, asks: std.sync.Channel<Ask>, replies: std.sync.Channel<Reply>, began: u64) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Log }
+{
+    let events = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    let driver = Driver.new(r.opt.script ?? "")
+    let auto = r.opt.script is .Some(_)
+    r.desk.app.start(std.sys.Clock.now())
+    loop {
+        let now = std.sys.Clock.now()
+        let heard = mux_drain_events(shared, waker)
+        for ev in move heard {
+            match move ev {
+                .Output { mux_id, bytes } => { r.desk.app.now = now; r.desk.app.on_output(mux_id, bytes.view_of()) }
+                .Exited { mux_id } | .StreamClosed { mux_id } => r.desk.app.on_exit(mux_id),
+                .Password { mux_id, enabled } => for i in 0u64..r.desk.app.terms.len() { if r.desk.app.terms[i].run == mux_id { r.desk.app.terms[i].st.set_password_input(enabled) } },
+            }
+        }
+        loop {
+            match replies.try_recv() {
+                .Ok(rep) => { let Reply { space, tag, cwd, done } = move rep; r.desk.app.on_done(space, tag, cwd, move done) }
+                .Err(_) => break,
+            }
+        }
+        r.desk.app.tick(now)
+        r.carry_out(shared, waker, asks)
+        r.present(now, began)
+        if auto && r.drawn {
+            match driver.step(mut r.desk, now) {
+                .Go => {}
+                .Shot(path) => {
+                    r.draw_now()
+                    if !r.sh.screenshot(path) { complain("cannot write ${path}"); return 4u8 }
+                }
+                .Say(s) => { print_out("${s}\n") }
+                .Stop(why) => { if why.is_empty() { r.desk.app.quit = true } else { complain(why); return 1u8 } }
+            }
+            r.carry_out(shared, waker, asks)
+            r.present(now, began)
+        }
+        r.keep_settings()
+        if r.desk.app.quit { return 0u8 }
+        let wait = r.wait_ms(std.sys.Clock.now())
+        if auto { wait = std.num.min(wait, 4u64) }
+        let n = {
+            let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, EVENTS)
+            r.sh.poll(wait, mut into)
+        }
+        r.desk.app.now = std.sys.Clock.now()
+        for i in 0u64..n {
+            let ev = events.get(i)
+            let text = r.typed(ev.kind)
+            r.desk.on_host(ev, text)
+            if ev.kind == ui.engine.EV_RESIZE {
+                r.ime = ui.Rect.zero()
+                let scale = window_scale(r.sh, r.opt.headless)
+                if scale != r.desk.app.font.m.scale_factor { r.rescale() }
+            }
+        }
+    }
+}
+
+/// The window moved to a screen with another scale.
+fn Run.rescale(mut r: Run) needs { ui.WindowHost } {
+    let m = cell_metrics(r.sh, r.desk.app.font.face, r.opt.headless)
+    r.desk.app.font.m = m
+    for i in 0u64..r.desk.app.terms.len() { r.desk.app.terms[i].st.set_metrics(m, TERM_SIZE) }
+    r.desk.app.place()
+    r.desk.app.dirty = true
+}
+
+fn Run.typed(r: Run, kind: u32) -> str needs { ui.WindowHost } {
+    if kind != ui.engine.EV_PREEDIT && kind != ui.engine.EV_COMMIT { return "" }
+    let room = std.buf.filled<u8>(1024u64, 0u8)
+    let n = {
+        let into = std.buf.slice_u8_mut(mut room, 0u64, 1024u64)
+        if kind == ui.engine.EV_PREEDIT { r.sh.ime_preedit(mut into) } else { r.sh.ime_commit(mut into) }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { out.push_byte(room.get(i)) }
+    out.into_str_lossy()
+}
+
+/// Do what the app asked for since the last time.
+fn Run.carry_out(mut r: Run, shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShared>>>, waker: std.sys.Waker, asks: std.sync.Channel<Ask>)
+    needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Env, std.sys.Clock }
+{
+    while !r.desk.app.out.is_empty() {
+        let all = std.mem.replace(mut r.desk.app.out, Vec.new<Out>())
+        for o in move all {
+            match move o {
+                .Spawn { id } => r.spawn(id, shared, waker),
+                .Send { run, bytes } => mux_push_cmd(shared, waker, .Send { mux_id: run, bytes: move bytes }),
+                .Resize { run, size } => mux_push_cmd(shared, waker, .Resize { mux_id: run, size, pixels: .None }),
+                .Kill { run } => mux_push_cmd(shared, waker, .Remove { mux_id: run }),
+                .Job { space, tag, cwd, job } => { let _ = asks.send(Ask { space, tag: move tag, cwd: move cwd, job: move job }) }
+                .Url(u) => { try { ui.desktop.open_url(u)? } catch { _ => r.desk.app.say("Cannot open ${u}") } }
+                .Clip(s) => { let _ = r.sh.clipboard_write(s) }
+                .Paste => if r.sh.clipboard_read() is .Some(s) { r.desk.app.paste(s) },
+                .PickFolder => {
+                    let got = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open Folder"), can_choose_files: false, can_choose_directories: true })? } catch {
+                        _ => { r.desk.app.say("The folder picker is not available"); .None }
+                    }
+                    if got is .Some(list) { if !list.is_empty() { r.desk.app.open_folder(list[0u64]) } }
+                }
+                .Metric(m) => if !r.metrics_path.is_empty() { r.metrics.push("{\"tsMs\":${std.sys.Clock.now() / NS_MS},\"event\":\"${m}}\n") },
+            }
+        }
+    }
+}
+
+fn Run.spawn(mut r: Run, id: u32, shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShared>>>, waker: std.sys.Waker) needs { pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc } {
+    let ix = r.desk.app.term_ix(id) ?? return
+    let run = r.desk.app.terms[ix].run
+    let size = r.desk.app.terms[ix].st.term.size()
+    let cwd = r.desk.app.terms[ix].cwd.clone()
+    try {
+        let s = ui.terminal.LocalSession.spawn_with_env(r.launch.program, r.launch.args.view_of(), cwd, size, r.launch.env.view_of())?
+        mux_push_cmd(shared, waker, .Add { mux_id: run, local: move s })
+        let first = startup_line(r.desk.app.pinned(id))
+        if !first.is_empty() { mux_push_cmd(shared, waker, .Send { mux_id: run, bytes: std.bytes.Bytes.from_vec(std.bytes.of_str(first)) }) }
+    } catch {
+        err => r.desk.app.on_spawn_failed(id, "${err}")
+    }
+}
+
+/// Write the layout and settings once the pointer is up again.
+fn Run.keep_settings(mut r: Run) needs { std.sys.Fs } {
+    if !(r.desk.app.drag is .None) { return }
+    if r.desk.app.lay_dirty {
+        r.desk.app.lay_dirty = false
+        save(std.path.join_in(std.path.host_flavor(), r.opt.dir, "layout.json"), r.desk.app.lay)
+    }
+    try { r.desk.app.prefs.save_if_dirty()? } catch { core.Fail { .. } => {} }
+    if !r.metrics.is_empty() {
+        let old = try { std.sys.Fs.read_text(r.metrics_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        old.push(r.metrics)
+        try { std.sys.Fs.write_atomic(r.metrics_path, std.bytes.of_str(old))? } catch { std.sys.IoError { .. } => {} }
+        r.metrics = ""
+    }
+}
+
+fn Run.wait_ms(r: Run, now: u64) -> u64 {
+    if r.desk.app.dirty || r.sh.has_pending_submit() || !r.desk.app.out.is_empty() { return 0u64 }
+    let due = r.desk.app.deadline()
+    for t in r.desk.app.terms { if t.seen && (t.st.dirty || t.st.has_pending_snapshot() || t.st.has_pending_media_sync()) { due = std.num.min(due, r.drawn_at + FRAME_NS) } }
+    let ms = if due <= now { 0u64 } else { std.num.min(IDLE_MS, (due - now + 999_999u64) / NS_MS) }
+    if r.scene.wants_frame() { std.num.min(ms, 16u64) } else { ms }
+}
+
+/// Draw when something changed.
+fn Run.present(mut r: Run, now: u64, began: u64) needs { ui.WindowHost, std.sys.Clock } {
+    let shells = false
+    for i in 0u64..r.desk.app.terms.len() {
+        if !r.desk.app.terms[i].seen { continue }
+        if r.desk.app.terms[i].st.has_pending_snapshot() { r.desk.app.terms[i].st.flush_snapshot() }
+        if r.desk.app.terms[i].st.has_pending_media_sync() { r.desk.app.terms[i].st.sync_gpu_media(mut r.sh) }
+        if r.desk.app.terms[i].st.dirty { shells = true }
+    }
+    let waiting = r.sh.has_pending_submit()
+    if !r.desk.app.dirty && !shells && !waiting && !r.scene.wants_frame() { return }
+    if !r.desk.app.dirty && !waiting && r.drawn && now < r.drawn_at + FRAME_NS { return }
+    r.draw_now()
+    r.drawn_at = now
+    if !r.shown {
+        r.shown = true
+        if !r.opt.headless { r.sh.set_visible(true) }
+        r.desk.app.first_paint_ms = ((std.sys.Clock.now() - began) / 10_000u64).to_f32() / 100.0
+        r.desk.app.dirty = true
+        r.desk.app.out.push(.Metric("boot_ready\",\"ms\":${ms(std.sys.Clock.now() - began)}"))
+    }
+}
+
+fn Run.draw_now(mut r: Run) needs { ui.WindowHost } {
+    r.desk.app.dirty = false
+    for i in 0u64..r.desk.app.terms.len() { if r.desk.app.terms[i].seen { r.desk.app.terms[i].st.flush_snapshot(); r.desk.app.terms[i].st.dirty = false } }
+    r.desk.draw()
+    r.scene.invalidate()
+    let kind = r.scene.step_host_with(r.desk, mut r.sh, show)
+    if r.opt.headless { let _ = r.sh.present_offscreen(mut r.scene, kind, false) } else { let _ = r.sh.present(mut r.scene, kind, r.scene.wants_frame()) }
+    r.drawn = true
+    if !r.sh.has_pending_submit() { for i in 0u64..r.desk.app.terms.len() { if r.desk.app.terms[i].seen { r.desk.app.terms[i].st.mark_presented() } } }
+    let _ = r.sh.set_cursor(r.desk.cursor())
+    r.tell_ime()
+}
+
+/// Tell the input method where the caret is, so its window opens in the right place.
+fn Run.tell_ime(mut r: Run) needs { ui.WindowHost } {
+    if !r.sh.has_cap(ui.CAP_IME) { return }
+    let at = r.desk.caret()
+    if at.x == r.ime.x && at.y == r.ime.y && at.h == r.ime.h { return }
+    r.ime = at
+    let _ = r.sh.set_ime_cursor(if at.h > 0.0 { ui.ImeCursor.at(at, 0u32, 0u32) } else { ui.ImeCursor.inactive() })
+}

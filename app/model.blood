@@ -1,0 +1,338 @@
+/// The whole state of the app. Nothing here touches the window, files or processes: work for the
+/// outside world is queued in `out`, and the main loop carries it out. So tests can drive the app
+/// with plain function calls.
+namespace sidebench
+
+@derive(Copy, Eq, Show) pub enum ReviewView { Explorer, Search, Git }
+
+@derive(Copy, Eq, Show) pub enum ScrollId { None, Rail, Tree, Hits, Scm, Graph, Branches, Quick, Tabs, EdY, EdX, EdXLeft }
+pub const SCROLLS: u64 = 12
+pub fn ScrollId.ix(s: ScrollId) -> u64 {
+    match s {
+        .None => 0u64, .Rail => 1u64, .Tree => 2u64, .Hits => 3u64, .Scm => 4u64, .Graph => 5u64,
+        .Branches => 6u64, .Quick => 7u64, .Tabs => 8u64, .EdY => 9u64, .EdX => 10u64, .EdXLeft => 11u64,
+    }
+}
+
+/// Everything a click can mean.
+@derive(Copy, Eq, Show) pub enum Act {
+    None,
+    /// Takes the click so nothing below gets it.
+    Block,
+    Thumb(ScrollId),
+    Field(FieldId),
+    // top bar and rail
+    Room(core.Room),
+    Space(u32),
+    CloseSpace(u32),
+    NewSpace,
+    RailToggle,
+    RailEdge,
+    Port(u16),
+    // run room
+    Pane(u32),
+    Pin(u32),
+    Split { id: u32, axis: core.Axis },
+    ClosePane(u32),
+    Divider(u32),
+    // review room
+    View(ReviewView),
+    SideEdge,
+    GitEdge,
+    DrawerEdge,
+    Drawer,
+    Tab(u32),
+    CloseTab(u32),
+    Ed(EdAct),
+    Tree(TreeAct),
+    Search(SearchAct),
+    Scm(ScmAct),
+    Graph(GraphAct),
+    // things on top
+    Quick(u32),
+    Menu(u32),
+    Answer(bool),
+    CloseTop,
+}
+
+/// Who gets the keyboard.
+@derive(Copy, Eq, Show) pub enum Focus { None, Term(u32), Field(FieldId), Editor, Tree }
+
+/// What the pointer is dragging. Start values are kept so the drag stays exact.
+@derive(Copy) pub enum Drag {
+    None,
+    Rail { x: f32, w: f32 },
+    Divider { ix: u32 },
+    Side { x: f32, w: f32 },
+    GitSplit { y: f32, h: f32 },
+    Drawer { y: f32, h: f32 },
+    Thumb { id: ScrollId, y: f32, at: f32, per_pt: f32 },
+    Select(FieldId),
+    Term(u32),
+    Text { left: bool },
+    Minimap { y: f32, at: f32, per_pt: f32 },
+}
+
+/// What we know about the folder of one space.
+pub struct Repo {
+    id: u32
+    status: Option<core.RepoStatus>
+    commits: Option<Vec<core.CommitRow>>
+    branches: Vec<core.BranchInfo>
+    files: Option<Vec<str>>
+    walking: bool
+    /// One refresh at a time. `again`: 0 nothing waits, 1 a status is wanted, 2 a full refresh is wanted.
+    busy: bool
+    full: bool
+    again: u8
+    last_run: u64
+    due: u64
+    /// Ports its shells mentioned, and those that answer.
+    ports: Vec<u16>
+    live: Vec<u16>
+    follow: u32
+}
+
+pub fn Repo.new(id: u32) -> Repo {
+    Repo {
+        id, status: .None, commits: .None, branches: Vec.new<core.BranchInfo>(), files: .None, walking: false, busy: false, full: false,
+        again: 0u8, last_run: 0u64, due: 0u64, ports: Vec.new<u16>(), live: Vec.new<u16>(), follow: 0u32,
+    }
+}
+
+/// Which question a background job answers.
+@derive(Eq, Show) pub enum Tag {
+    Status,
+    Log,
+    Branches,
+    Files,
+    /// Repo root of the folder a shell moved to.
+    Follow { pane: u32, seq: u32, dir: str },
+    Ports,
+    Search { seq: u32 },
+    CommitFiles,
+    /// The full message of a commit, to copy.
+    Message { subject: str },
+    /// Text for the tab with this uid.
+    Load { tab: u32, gen: u32 },
+    Save { tab: u32, path: str },
+    /// New index text for a tab, after staging one change.
+    StageHunk { tab: u32, text: str, path: str },
+    /// A git command the user asked for: say `note`, then refresh.
+    Git { note: str, clear_commit: bool },
+    Create { path: str, is_dir: bool },
+}
+
+pub enum Out {
+    Spawn { id: u32 },
+    Send { run: u64, bytes: std.bytes.Bytes },
+    Resize { run: u64, size: vt.GridSize },
+    Kill { run: u64 },
+    Job { space: u32, tag: Tag, cwd: str, job: core.Job },
+    Url(str),
+    Clip(str),
+    /// Read the clipboard and hand it to whoever has the keyboard.
+    Paste,
+    PickFolder,
+    Metric(str),
+}
+
+pub struct App {
+    lay: core.Layout
+    lay_dirty: bool
+    prefs: core.Prefs
+    mac: bool
+    home: str
+    w: f32
+    h: f32
+    now: u64
+    font: TermFont
+    limits: ui.terminal.KittyTransferLimits
+    focus: Focus
+    active_window: bool
+    terms: Vec<Term>
+    next_run: u64
+    repos: Vec<Repo>
+    /// The user opened the rail while in Review.
+    rail_open: bool
+    drawer: bool
+    pin_for: u32
+    toast: str
+    toast_until: u64
+    drag: Drag
+    port_at: u64
+    port_busy: bool
+    /// Something changed that needs a new frame.
+    dirty: bool
+    quit: bool
+    /// The caret is in the visible half of its blink.
+    blink: bool
+    blink_at: u64
+    first_paint_ms: f32
+    out: Vec<Out>
+    fields: Vec<Field>
+    scroll: Vec<f32>
+    /// Dividers of the run room on screen, in the order `Act.Divider` counts them.
+    bars: Vec<Bar>
+    slots: Vec<Slot>
+    view: ReviewView
+    side: bool
+    /// A git command is running; the buttons rest until it is done.
+    git_busy: bool
+    benches: Vec<Bench>
+    next_tab: u32
+    ed_view: EdView
+    tree: Tree
+    search: Search
+    scm: Scm
+    graph: Graph
+    quick: Quick
+    top: Top
+}
+
+pub fn App.new(move lay: core.Layout, move prefs: core.Prefs, font: TermFont) -> App {
+    let fields = Vec.new<Field>()
+    for hint in ["claude or npm run dev", "Search in files...", "Open file by name...", "", "Message", "Filter by message, author, hash, ref", "Create new branch...", "Find", "Replace", "File name"] {
+        fields.push(Field.new(hint))
+    }
+    let scroll = Vec.new<f32>()
+    for _ in 0u64..SCROLLS { scroll.push(0.0) }
+    let m = App {
+        lay: move lay, lay_dirty: false, prefs: move prefs, mac: on_mac(), home: "", w: 1280.0, h: 800.0, now: 0u64, font,
+        limits: ui.terminal.KittyTransferLimits.none(), focus: .None, active_window: true, terms: Vec.new<Term>(), next_run: 1u64,
+        repos: Vec.new<Repo>(), rail_open: false, drawer: false, pin_for: 0u32, toast: "", toast_until: 0u64, drag: .None,
+        port_at: 0u64, port_busy: false, dirty: true, quit: false, blink: true, blink_at: 0u64, first_paint_ms: 0.0,
+        out: Vec.new<Out>(), fields: move fields, scroll: move scroll, bars: Vec.new<Bar>(), slots: Vec.new<Slot>(),
+        view: .Explorer, side: true, git_busy: false, benches: Vec.new<Bench>(), next_tab: 1u32, ed_view: EdView.new(),
+        tree: Tree.new(), search: Search.new(), scm: Scm.new(), graph: Graph.new(), quick: Quick.new(), top: .None,
+    }
+    m.ed_view.inline = m.prefs.get("sb.diff.inline", 0.0, 0.0, 1.0) > 0.5
+    m.ed_view.collapse = m.prefs.get("sb.diff.collapse", 0.0, 0.0, 1.0) > 0.5
+    m.ed_view.minimap = m.prefs.get("sb.minimap", 1.0, 0.0, 1.0) > 0.5
+    m
+}
+
+// ---- looking things up ----
+
+/// Index of the active space.
+pub fn App.six(m: App) -> u64 { m.lay.active_ix() }
+pub fn App.space_id(m: App) -> u32 { m.lay.spaces[m.six()].id }
+pub fn App.cwd(m: App) -> str { m.lay.spaces[m.six()].cwd.clone() }
+pub fn App.space_ix(m: App, id: u32) -> Option<u64> {
+    for i in 0u64..m.lay.spaces.len() { if m.lay.spaces[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn App.term_ix(m: App, id: u32) -> Option<u64> {
+    for i in 0u64..m.terms.len() { if m.terms[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn App.repo_ix(m: App, id: u32) -> Option<u64> {
+    for i in 0u64..m.repos.len() { if m.repos[i].id == id { return .Some(i) } }
+    .None
+}
+/// The space a pane or quick shell belongs to.
+pub fn App.space_of(m: App, pane: u32) -> Option<u32> {
+    let panes = Vec.new<u32>()
+    for s in m.lay.spaces {
+        if pane == QUICK + s.id { return .Some(s.id) }
+        panes.clear()
+        s.root.panes(mut panes)
+        if panes.contains(pane) { return .Some(s.id) }
+    }
+    .None
+}
+pub fn App.reviewing(m: App) -> bool { m.lay.room == core.Room.Review }
+
+/// How busy the agents in a space are: waiting beats working beats idle.
+pub fn App.space_agent(m: App, ix: u64) -> Agent {
+    let panes = Vec.new<u32>()
+    m.lay.spaces[ix].root.panes(mut panes)
+    let best = Agent.Idle
+    for p in panes {
+        if m.term_ix(p) is .Some(t) {
+            if m.terms[t].watch.state == .Waiting { return .Waiting }
+            if m.terms[t].watch.state == .Working { best = .Working }
+        }
+    }
+    best
+}
+
+pub fn App.field_on(m: App, id: FieldId) -> bool { m.active_window && m.focus == .Field(id) }
+
+// ---- small changes ----
+
+pub fn App.say(mut m: App, msg: str) {
+    m.toast = msg.clone()
+    m.toast_until = m.now + 2_200_000_000u64
+    m.dirty = true
+}
+
+/// Move the keyboard. Terminals learn about it, because they draw their cursor differently.
+pub fn App.focus_on(mut m: App, to: Focus) {
+    if m.focus == to { return }
+    let from = m.focus
+    m.focus = to
+    m.blink = true
+    m.blink_at = m.now + BLINK_NS
+    m.dirty = true
+    if from is .Term(a) { m.term_input(a, .Focus(false)) }
+    if to is .Term(b) { if m.active_window { m.term_input(b, .Focus(true)) } }
+}
+pub const BLINK_NS: u64 = 530_000_000
+
+pub fn App.focus_field(mut m: App, id: FieldId) { m.focus_on(.Field(id)); code.select_all(mut m.fields[id.ix()].buf) }
+
+/// Give the keyboard back to whatever the room is about.
+pub fn App.focus_home(mut m: App) {
+    if m.reviewing() {
+        let quick = QUICK + m.space_id()
+        if m.drawer && m.focus == .Term(quick) { return }
+        m.focus_on(if m.active_tab() is .Some(_) { .Editor } else { .None })
+    } else {
+        m.focus_on(.Term(m.lay.spaces[m.six()].focused))
+    }
+}
+
+pub fn App.job(mut m: App, move tag: Tag, move job: core.Job) {
+    let space = m.space_id()
+    let cwd = m.cwd()
+    m.out.push(.Job { space, tag: move tag, cwd: move cwd, job: move job })
+}
+
+/// Run a git command for the user, one at a time.
+pub fn App.git(mut m: App, move job: core.Job, note: str) {
+    if m.git_busy { return }
+    m.git_busy = true
+    m.dirty = true
+    m.job(.Git { note: note.clone(), clear_commit: false }, move job)
+}
+
+pub fn App.scroll_to(mut m: App, id: ScrollId, y: f32) {
+    let v = std.f32.max(0.0, y)
+    if m.scroll[id.ix()] != v { m.scroll[id.ix()] = v; m.dirty = true }
+}
+
+// ---- layout of the window ----
+
+/// Width of the open rail; the run room always starts there, so opening Review never resizes a shell.
+pub fn App.rail_w(m: App) -> f32 { snap(m.prefs.get("sb.rail.w", RAIL_W, RAIL_MIN, RAIL_MAX)) }
+pub fn App.rail_compact(m: App) -> bool { m.reviewing() && !m.rail_open }
+
+pub fn App.stage(m: App, room: core.Room) -> ui.Rect {
+    let x = if room == .Review && !m.rail_open { RAIL_COMPACT } else { m.rail_w() }
+    ui.Rect.new(x, TOP_H, std.f32.max(0.0, m.w - x), std.f32.max(0.0, m.h - TOP_H - STATUS_H))
+}
+
+/// Height of the quick shell panel, its header included.
+pub fn App.drawer_h(m: App) -> f32 {
+    let max = std.f32.min(520.0, std.f32.floor(m.h * 0.65))
+    std.f32.min(m.prefs.get("sb.review.drawerH", 220.0, 120.0, 520.0), std.f32.max(120.0, max))
+}
+pub const DRAWER_HEAD: f32 = 26.0
+
+/// Where the quick shell's grid is.
+pub fn App.drawer_grid(m: App) -> ui.Rect {
+    let s = m.stage(.Review)
+    let h = m.drawer_h()
+    ui.Rect.new(s.x, s.y + s.h - h + DRAWER_HEAD, s.w, h - DRAWER_HEAD)
+}

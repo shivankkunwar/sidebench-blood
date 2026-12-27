@@ -1,0 +1,1260 @@
+namespace code
+
+/// Syntax highlight categories matching `SYNTAX_SPECS` in Sidebench's `editor.ts`.
+@derive(Copy, Eq)
+pub enum Tone {
+    Plain,
+    Control,
+    Keyword,
+    Str,
+    Number,
+    Regexp,
+    Escape,
+    Comment,
+    Function,
+    Type,
+    Variable,
+    Constant,
+    Operator,
+    Meta,
+    Heading,
+    Link,
+    Invalid,
+}
+
+/// Highlighted half-open byte range on a single line. Gaps between spans are `Tone.Plain`.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+    pub tone: Tone,
+}
+
+/// 0xRRGGBB color from `SYNTAX_SPECS` / `oledTheme` in `editor.ts`.
+pub fn tone_rgb(t: Tone) -> u32 {
+    match t {
+        .Plain => 0xD4D4D4u32,
+        .Control => 0xC586C0u32,
+        .Keyword => 0x569CD6u32,
+        .Str => 0xCE9178u32,
+        .Number => 0xB5CEA8u32,
+        .Regexp => 0xD16969u32,
+        .Escape => 0xD7BA7Du32,
+        .Comment => 0x6A9955u32,
+        .Function => 0xDCDCAAu32,
+        .Type => 0x4EC9B0u32,
+        .Variable => 0x9CDCFEu32,
+        .Constant => 0x4FC1FFu32,
+        .Operator => 0xD4D4D4u32,
+        .Meta => 0x808080u32,
+        .Heading => 0x569CD6u32,
+        .Link => 0x3794FFu32,
+        .Invalid => 0xF44747u32,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HlKind {
+    Plain,
+    Syntax,
+    Html,
+    Css,
+    Scss,
+    Markdown,
+    Java,
+    CSharp,
+    Go,
+    Php,
+    Ruby,
+    PowerShell,
+    Lua,
+    Zig,
+}
+
+@derive(Copy, Eq)
+priv enum LexState {
+    Plain,
+    Syntax { lex: syntax.Lexer },
+    // Html modes: 0 = markup, 1 = <!-- comment -->, 2 = <script> (sub), 3 = <style>, 4 = <style> /* comment */
+    Html { mode: u8, sub: syntax.Lexer },
+    Css { in_block: bool },
+    Md { fence_ch: u8, fence_len: u8 },
+    // Table lexer cross-line state: in_block (0 = none, 1 = block comment), str_delim (0 = none)
+    Table { in_block: u8, str_delim: u8 },
+}
+
+/// Incremental line-oriented syntax highlighter caching start-of-line lexer states.
+pub struct Highlighter {
+    priv kind: HlKind,
+    priv init_state: LexState,
+    priv states: Vec<LexState>,
+    priv dirty_from: u32,
+    priv dirty_end: u32,
+    priv scratch: Vec<syntax.Span>,
+}
+
+priv fn push_span(mut out: Vec<Span>, start: u32, end: u32, tone: Tone) {
+    if start >= end || tone == .Plain { return }
+    if !out.is_empty() {
+        let last_i: u64 = out.len() - 1u64
+        let prev: Span = out[last_i]
+        if prev.end == start && prev.tone == tone {
+            out[last_i] = Span { start: prev.start, end, tone }
+            return
+        }
+    }
+    out.push(Span { start, end, tone })
+}
+
+priv fn is_control_kw(w: str) -> bool {
+    let n: u64 = w.len()
+    if n < 2u64 || n > 8u64 { return false }
+    match n {
+        2u64 => w == "if" || w == "do" || w == "in" || w == "of" || w == "fi" || w == "as",
+        3u64 => w == "for" || w == "try" || w == "use" || w == "mod" || w == "end",
+        4u64 => w == "else" || w == "elif" || w == "case" || w == "loop" || w == "from"
+            || w == "with" || w == "pass" || w == "goto" || w == "when" || w == "then"
+            || w == "done" || w == "esac" || w == "fail" || w == "next",
+        5u64 => w == "while" || w == "match" || w == "break" || w == "catch" || w == "throw"
+            || w == "raise" || w == "yield" || w == "await" || w == "defer" || w == "elsif"
+            || w == "until" || w == "fails" || w == "begin" || w == "using",
+        6u64 => w == "return" || w == "import" || w == "export" || w == "switch" || w == "except"
+            || w == "unless" || w == "rescue" || w == "ensure" || w == "elseif" || w == "select",
+        7u64 => w == "default" || w == "finally" || w == "package" || w == "require" || w == "include"
+            || w == "foreach",
+        8u64 => w == "continue" || w == "errdefer",
+        _ => false,
+    }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == 95u8 || b == 36u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95u8 || b == 36u8
+}
+
+priv fn classify_ident(line: str, start: u64, end: u64) -> Tone {
+    let bytes: [u8] = line
+    if start >= end { return .Plain }
+    // Name followed immediately by '(' -> Function.
+    if end < bytes.len && bytes[end] == 40u8 {
+        return .Function
+    }
+    let b0: u8 = bytes[start]
+    if std.text.is_ascii_upper(b0) {
+        let len: u64 = end - start
+        if len >= 2u64 {
+            let all_caps: bool = true
+            let has_letter: bool = false
+            let i: u64 = start
+            while i < end {
+                let c: u8 = bytes[i]
+                if std.text.is_ascii_lower(c) {
+                    all_caps = false
+                    break
+                }
+                if std.text.is_ascii_upper(c) {
+                    has_letter = true
+                }
+                i += 1u64
+            }
+            if all_caps && has_letter {
+                return .Constant
+            }
+        }
+        return .Type
+    }
+    .Variable
+}
+
+/// Emit a string span, splitting backslash escape sequences into `Tone.Escape`.
+priv fn emit_string_with_escapes(line: str, start: u64, end: u64, allow_escapes: bool, mut out: Vec<Span>) {
+    if !allow_escapes {
+        push_span(mut out, start.to_u32(), end.to_u32(), .Str)
+        return
+    }
+    let bytes: [u8] = line
+    let seg: u64 = start
+    let i: u64 = start
+    while i < end {
+        if bytes[i] == 92u8 && i + 1u64 < end {
+            if i > seg {
+                push_span(mut out, seg.to_u32(), i.to_u32(), .Str)
+            }
+            let esc_end: u64 = i + 2u64
+            let next_b: u8 = bytes[i + 1u64]
+            if next_b == 120u8 && i + 4u64 <= end {
+                // \xHH
+                esc_end = i + 4u64
+            } else if next_b == 117u8 && i + 2u64 < end {
+                if bytes[i + 2u64] == 123u8 {
+                    // \u{...}
+                    let k: u64 = i + 3u64
+                    while k < end && bytes[k] != 125u8 { k += 1u64 }
+                    esc_end = if k < end { k + 1u64 } else { end }
+                } else if i + 6u64 <= end {
+                    // \uHHHH
+                    esc_end = i + 6u64
+                }
+            }
+            push_span(mut out, i.to_u32(), esc_end.to_u32(), .Escape)
+            i = esc_end
+            seg = esc_end
+        } else {
+            i += 1u64
+        }
+    }
+    if seg < end {
+        push_span(mut out, seg.to_u32(), end.to_u32(), .Str)
+    }
+}
+
+/// Scan a `syntax.Tone.Plain` slice for identifiers and operators to refine.
+priv fn refine_plain_slice(line: str, s: u64, e: u64, mut out: Vec<Span>) {
+    let bytes: [u8] = line
+    let i: u64 = s
+    while i < e {
+        let c: u8 = bytes[i]
+        if c == 32u8 || c == 9u8 {
+            i += 1u64
+            continue
+        }
+        if is_ident_start(c) {
+            let id0: u64 = i
+            i += 1u64
+            while i < e && is_ident_cont(bytes[i]) { i += 1u64 }
+            let t: Tone = classify_ident(line, id0, i)
+            push_span(mut out, id0.to_u32(), i.to_u32(), t)
+            continue
+        }
+        let op0: u64 = i
+        i += 1u64
+        while i < e && bytes[i] != 32u8 && bytes[i] != 9u8 && !is_ident_start(bytes[i]) {
+            i += 1u64
+        }
+        push_span(mut out, op0.to_u32(), i.to_u32(), .Operator)
+    }
+}
+
+/// Refine `syntax.Span`s emitted by Blood's `syntax` package into our `Tone` palette.
+priv fn lex_syntax_line(mut lex: syntax.Lexer, line: str, mut scratch: Vec<syntax.Span>, emit: bool, mut out: Vec<Span>) -> syntax.Lexer {
+    let lang: syntax.Lang = lex.language
+    scratch.clear()
+    syntax.lex_line(mut lex, line, mut scratch)
+    if !emit { return lex }
+
+    let refine_idents: bool = !(lang is .Plain | .Diff | .Json)
+    let bytes: [u8] = line
+    for sp in scratch {
+        let s: u64 = sp.start
+        let e: u64 = sp.end
+        if s >= e { continue }
+        match sp.tone {
+            .Space => (),
+            .Plain => {
+                if refine_idents {
+                    refine_plain_slice(line, s, e, mut out)
+                }
+            },
+            .Keyword => {
+                let word: view str = line[s..e]
+                let t: Tone = if is_control_kw(word) { .Control } else { .Keyword }
+                push_span(mut out, s.to_u32(), e.to_u32(), t)
+            },
+            .StringLit => {
+                if lang == .WebScript && bytes[s] == 47u8 {
+                    push_span(mut out, s.to_u32(), e.to_u32(), .Regexp)
+                } else {
+                    let is_raw: bool = (s + 1u64 < e && bytes[s] == 114u8 && (bytes[s + 1u64] == 34u8 || bytes[s + 1u64] == 35u8))
+                    emit_string_with_escapes(line, s, e, !is_raw, mut out)
+                }
+            },
+            .Comment => push_span(mut out, s.to_u32(), e.to_u32(), .Comment),
+            .Number => push_span(mut out, s.to_u32(), e.to_u32(), .Number),
+            .Type => {
+                let t: Tone = if refine_idents { classify_ident(line, s, e) } else { .Type }
+                push_span(mut out, s.to_u32(), e.to_u32(), t)
+            },
+            .Function => push_span(mut out, s.to_u32(), e.to_u32(), .Function),
+            .Constant => push_span(mut out, s.to_u32(), e.to_u32(), .Constant),
+            .Property | .Parameter | .Variable => {
+                let t: Tone = classify_ident(line, s, e)
+                push_span(mut out, s.to_u32(), e.to_u32(), t)
+            },
+            .Operator | .Punctuation => push_span(mut out, s.to_u32(), e.to_u32(), .Operator),
+            .Addition => push_span(mut out, s.to_u32(), e.to_u32(), .Comment),
+            .Deletion => push_span(mut out, s.to_u32(), e.to_u32(), .Invalid),
+            .Info => push_span(mut out, s.to_u32(), e.to_u32(), .Meta),
+        }
+    }
+    lex
+}
+
+// --- CSS / SCSS lexer ---
+
+priv fn lex_css_line(in_block: bool, is_scss: bool, line: str, emit: bool, mut out: Vec<Span>) -> bool {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len
+    let i: u64 = 0u64
+    let blk: bool = in_block
+
+    while i < n {
+        if blk {
+            let start: u64 = i
+            while i < n {
+                if bytes[i] == 42u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+                    i += 2u64
+                    blk = false
+                    break
+                }
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Comment) }
+            continue
+        }
+
+        let c: u8 = bytes[i]
+        if c == 32u8 || c == 9u8 {
+            i += 1u64
+            continue
+        }
+        // Block comment /* ... */
+        if c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+            let start: u64 = i
+            i += 2u64
+            blk = true
+            while i < n {
+                if bytes[i] == 42u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+                    i += 2u64
+                    blk = false
+                    break
+                }
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Comment) }
+            continue
+        }
+        // Line comment // in SCSS/Less
+        if is_scss && c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+            if emit { push_span(mut out, i.to_u32(), n.to_u32(), .Comment) }
+            break
+        }
+        // Strings "..." / '...'
+        if c == 34u8 || c == 39u8 {
+            let start: u64 = i
+            let q: u8 = c
+            i += 1u64
+            while i < n {
+                if bytes[i] == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if bytes[i] == q {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            if emit { emit_string_with_escapes(line, start, i, true, mut out) }
+            continue
+        }
+        // @-rules (@media, @import, @keyframes)
+        if c == 64u8 {
+            let start: u64 = i
+            i += 1u64
+            while i < n && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == 45u8 || bytes[i] == 95u8) {
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Control) }
+            continue
+        }
+        // Hex color or ID selector #...
+        if c == 35u8 {
+            let start: u64 = i
+            i += 1u64
+            let all_hex: bool = true
+            while i < n && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == 45u8 || bytes[i] == 95u8) {
+                if !std.text.is_ascii_hexdigit(bytes[i]) { all_hex = false }
+                i += 1u64
+            }
+            let len: u64 = i - start - 1u64
+            let is_hex_color: bool = all_hex && (len == 3u64 || len == 4u64 || len == 6u64 || len == 8u64)
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), if is_hex_color { .Number } else { .Type }) }
+            continue
+        }
+        // Class selector .foo
+        if c == 46u8 && i + 1u64 < n && (std.text.is_ascii_alpha(bytes[i + 1u64]) || bytes[i + 1u64] == 45u8 || bytes[i + 1u64] == 95u8) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == 45u8 || bytes[i] == 95u8) {
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Type) }
+            continue
+        }
+        // Numbers with optional CSS units (12px, 1.5rem, 50%)
+        if std.text.is_ascii_digit(c) {
+            let start: u64 = i
+            while i < n && (std.text.is_ascii_digit(bytes[i]) || bytes[i] == 46u8) { i += 1u64 }
+            while i < n && (std.text.is_ascii_alpha(bytes[i]) || bytes[i] == 37u8) { i += 1u64 }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Number) }
+            continue
+        }
+        // !important
+        if c == 33u8 && i + 1u64 < n && std.text.is_ascii_alpha(bytes[i + 1u64]) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && std.text.is_ascii_alpha(bytes[i]) { i += 1u64 }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Keyword) }
+            continue
+        }
+        // CSS variable $var (SCSS) or identifier / property / function
+        if std.text.is_ascii_alpha(c) || c == 45u8 || c == 95u8 || (is_scss && c == 36u8) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == 45u8 || bytes[i] == 95u8) {
+                i += 1u64
+            }
+            if emit {
+                let t: Tone = if i < n && bytes[i] == 40u8 {
+                    .Function
+                } else if i < n && bytes[i] == 58u8 {
+                    .Variable
+                } else if bytes[start] == 36u8 || (i - start >= 2u64 && bytes[start] == 45u8 && bytes[start + 1u64] == 45u8) {
+                    .Variable
+                } else {
+                    .Keyword
+                }
+                push_span(mut out, start.to_u32(), i.to_u32(), t)
+            }
+            continue
+        }
+        if emit { push_span(mut out, i.to_u32(), (i + 1u64).to_u32(), .Operator) }
+        i += 1u64
+    }
+    blk
+}
+
+// --- HTML / Vue / XML lexer (with <script> and <style> switching) ---
+
+priv fn eq_ascii_ci_at(line: str, at: u64, kw: str) -> bool {
+    if at + kw.len() > line.len() { return false }
+    std.text.eq_ignore_ascii_case(line[at..(at + kw.len())], kw)
+}
+
+priv fn find_close_tag_ci(line: str, tag: str) -> Option<u64> {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len
+    let tlen: u64 = tag.len()
+    let i: u64 = 0u64
+    while i + tlen + 2u64 <= n {
+        if bytes[i] == 60u8 && bytes[i + 1u64] == 47u8 && eq_ascii_ci_at(line, i + 2u64, tag) {
+            let after: u64 = i + 2u64 + tlen
+            if after >= n || bytes[after] == 62u8 || bytes[after] == 32u8 || bytes[after] == 9u8 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lex_html_line(
+    mode_in: u8,
+    mut sub: syntax.Lexer,
+    line: str,
+    mut scratch: Vec<syntax.Span>,
+    emit: bool,
+    mut out: Vec<Span>,
+) -> (u8, syntax.Lexer) {
+    let mode: u8 = mode_in
+
+    // Inside <script>...</script>
+    if mode == 2u8 {
+        match find_close_tag_ci(line, "script") {
+            .Some(close_at) => {
+                if close_at > 0u64 {
+                    sub = lex_syntax_line(mut sub, line[0u64..close_at], mut scratch, emit, mut out)
+                }
+                mode = 0u8
+                // Highlight the closing tag and any rest on the same line below starting at close_at.
+                return lex_html_markup(line, close_at, 0u8, mut sub, mut scratch, emit, mut out)
+            },
+            .None => {
+                sub = lex_syntax_line(mut sub, line, mut scratch, emit, mut out)
+                return (2u8, sub)
+            },
+        }
+    }
+
+    // Inside <style>...</style>
+    if mode == 3u8 || mode == 4u8 {
+        match find_close_tag_ci(line, "style") {
+            .Some(close_at) => {
+                if close_at > 0u64 {
+                    let _ = lex_css_line(mode == 4u8, true, line[0u64..close_at], emit, mut out)
+                }
+                return lex_html_markup(line, close_at, 0u8, mut sub, mut scratch, emit, mut out)
+            },
+            .None => {
+                let next_blk: bool = lex_css_line(mode == 4u8, true, line, emit, mut out)
+                return (if next_blk { 4u8 } else { 3u8 }, sub)
+            },
+        }
+    }
+
+    lex_html_markup(line, 0u64, mode, mut sub, mut scratch, emit, mut out)
+}
+
+priv fn lex_html_markup(
+    line: str,
+    start_at: u64,
+    mode_in: u8,
+    mut sub: syntax.Lexer,
+    mut scratch: Vec<syntax.Span>,
+    emit: bool,
+    mut out: Vec<Span>,
+) -> (u8, syntax.Lexer) {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len
+    let i: u64 = start_at
+    let mode: u8 = mode_in
+
+    while i < n {
+        if mode == 1u8 {
+            let start: u64 = i
+            while i < n {
+                if bytes[i] == 45u8 && i + 2u64 < n && bytes[i + 1u64] == 45u8 && bytes[i + 2u64] == 62u8 {
+                    i += 3u64
+                    mode = 0u8
+                    break
+                }
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Comment) }
+            continue
+        }
+
+        // Comment <!--
+        if bytes[i] == 60u8 && i + 3u64 < n && bytes[i + 1u64] == 33u8 && bytes[i + 2u64] == 45u8 && bytes[i + 3u64] == 45u8 {
+            let start: u64 = i
+            i += 4u64
+            mode = 1u8
+            while i < n {
+                if bytes[i] == 45u8 && i + 2u64 < n && bytes[i + 1u64] == 45u8 && bytes[i + 2u64] == 62u8 {
+                    i += 3u64
+                    mode = 0u8
+                    break
+                }
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Comment) }
+            continue
+        }
+
+        // Tag <tag ...> or </tag>
+        if bytes[i] == 60u8 && i + 1u64 < n && (std.text.is_ascii_alpha(bytes[i + 1u64]) || bytes[i + 1u64] == 47u8 || bytes[i + 1u64] == 33u8) {
+            let is_close: bool = bytes[i + 1u64] == 47u8
+            let open_end: u64 = if is_close || bytes[i + 1u64] == 33u8 { i + 2u64 } else { i + 1u64 }
+            if emit { push_span(mut out, i.to_u32(), open_end.to_u32(), .Meta) }
+            i = open_end
+            let tag_start: u64 = i
+            while i < n && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == 45u8 || bytes[i] == 95u8 || bytes[i] == 58u8) {
+                i += 1u64
+            }
+            let tag_end: u64 = i
+            if emit && tag_end > tag_start {
+                push_span(mut out, tag_start.to_u32(), tag_end.to_u32(), .Keyword)
+            }
+            // Scan attributes until '>'
+            let self_closing: bool = false
+            while i < n {
+                let c: u8 = bytes[i]
+                if c == 62u8 {
+                    if emit { push_span(mut out, i.to_u32(), (i + 1u64).to_u32(), .Meta) }
+                    i += 1u64
+                    break
+                }
+                if c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 62u8 {
+                    self_closing = true
+                    if emit { push_span(mut out, i.to_u32(), (i + 2u64).to_u32(), .Meta) }
+                    i += 2u64
+                    break
+                }
+                if c == 32u8 || c == 9u8 {
+                    i += 1u64
+                    continue
+                }
+                if c == 61u8 {
+                    if emit { push_span(mut out, i.to_u32(), (i + 1u64).to_u32(), .Operator) }
+                    i += 1u64
+                    continue
+                }
+                if c == 34u8 || c == 39u8 {
+                    let s0: u64 = i
+                    let q: u8 = c
+                    i += 1u64
+                    while i < n && bytes[i] != q { i += 1u64 }
+                    if i < n { i += 1u64 }
+                    if emit { push_span(mut out, s0.to_u32(), i.to_u32(), .Str) }
+                    continue
+                }
+                // Attribute name (including Vue @click, :prop, v-if, #slot)
+                let a0: u64 = i
+                while i < n && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 61u8 && bytes[i] != 62u8 && bytes[i] != 47u8 {
+                    i += 1u64
+                }
+                if i == a0 { i += 1u64 }
+                if emit { push_span(mut out, a0.to_u32(), i.to_u32(), .Variable) }
+            }
+
+            if !is_close && !self_closing && tag_end > tag_start {
+                let tag_name: view str = line[tag_start..tag_end]
+                if std.text.eq_ignore_ascii_case(tag_name, "script") {
+                    sub = syntax.start("ts")
+                    mode = 2u8
+                    if i < n {
+                        // Remainder on the same line after <script>
+                        match find_close_tag_ci(line[i..n], "script") {
+                            .Some(rel) => {
+                                if rel > 0u64 {
+                                    let tmp: Vec<Span> = []
+                                    sub = lex_syntax_line(mut sub, line[i..(i + rel)], mut scratch, emit, mut tmp)
+                                    for sp in tmp {
+                                        push_span(mut out, sp.start + i.to_u32(), sp.end + i.to_u32(), sp.tone)
+                                    }
+                                }
+                                mode = 0u8
+                                i += rel
+                            },
+                            .None => {
+                                let tmp: Vec<Span> = []
+                                sub = lex_syntax_line(mut sub, line[i..n], mut scratch, emit, mut tmp)
+                                for sp in tmp {
+                                    push_span(mut out, sp.start + i.to_u32(), sp.end + i.to_u32(), sp.tone)
+                                }
+                                break
+                            },
+                        }
+                    }
+                    continue
+                }
+                if std.text.eq_ignore_ascii_case(tag_name, "style") {
+                    mode = 3u8
+                    if i < n {
+                        match find_close_tag_ci(line[i..n], "style") {
+                            .Some(rel) => {
+                                if rel > 0u64 {
+                                    let tmp: Vec<Span> = []
+                                    let _ = lex_css_line(false, true, line[i..(i + rel)], emit, mut tmp)
+                                    for sp in tmp {
+                                        push_span(mut out, sp.start + i.to_u32(), sp.end + i.to_u32(), sp.tone)
+                                    }
+                                }
+                                mode = 0u8
+                                i += rel
+                            },
+                            .None => {
+                                let tmp: Vec<Span> = []
+                                let blk: bool = lex_css_line(false, true, line[i..n], emit, mut tmp)
+                                for sp in tmp {
+                                    push_span(mut out, sp.start + i.to_u32(), sp.end + i.to_u32(), sp.tone)
+                                }
+                                mode = if blk { 4u8 } else { 3u8 }
+                                break
+                            },
+                        }
+                    }
+                    continue
+                }
+            }
+            continue
+        }
+
+        // Vue mustache interpolation {{ expr }}
+        if bytes[i] == 123u8 && i + 1u64 < n && bytes[i + 1u64] == 123u8 {
+            if emit { push_span(mut out, i.to_u32(), (i + 2u64).to_u32(), .Meta) }
+            i += 2u64
+            let e0: u64 = i
+            while i + 1u64 < n && !(bytes[i] == 125u8 && bytes[i + 1u64] == 125u8) {
+                i += 1u64
+            }
+            if emit && i > e0 { push_span(mut out, e0.to_u32(), i.to_u32(), .Variable) }
+            if i + 1u64 < n && bytes[i] == 125u8 && bytes[i + 1u64] == 125u8 {
+                if emit { push_span(mut out, i.to_u32(), (i + 2u64).to_u32(), .Meta) }
+                i += 2u64
+            }
+            continue
+        }
+
+        i += 1u64
+    }
+    (mode, sub)
+}
+
+// --- Markdown lexer ---
+
+priv fn lex_markdown_line(fence_ch: u8, fence_len: u8, line: str, emit: bool, mut out: Vec<Span>) -> (u8, u8) {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len
+    let lead: u64 = 0u64
+    while lead < n && bytes[lead] == 32u8 { lead += 1u64 }
+
+    // Check for fenced code block opener/closer (``` or ~~~).
+    if lead < n && (bytes[lead] == 96u8 || bytes[lead] == 126u8) {
+        let ch: u8 = bytes[lead]
+        let cnt: u64 = 0u64
+        while lead + cnt < n && bytes[lead + cnt] == ch { cnt += 1u64 }
+        if cnt >= 3u64 {
+            if fence_ch == 0u8 {
+                if emit { push_span(mut out, 0u32, n.to_u32(), .Meta) }
+                let cl: u8 = if cnt > 255u64 { 255u8 } else { cnt.to_u8() }
+                return (ch, cl)
+            } else if ch == fence_ch && cnt >= fence_len.to_u64() {
+                if emit { push_span(mut out, 0u32, n.to_u32(), .Meta) }
+                return (0u8, 0u8)
+            }
+        }
+    }
+
+    if fence_ch != 0u8 {
+        if emit && n > 0u64 { push_span(mut out, 0u32, n.to_u32(), .Str) }
+        return (fence_ch, fence_len)
+    }
+    if !emit || n == 0u64 { return (0u8, 0u8) }
+
+    // ATX Headings: # ...
+    if lead < n && bytes[lead] == 35u8 {
+        let h: u64 = lead
+        while h < n && bytes[h] == 35u8 { h += 1u64 }
+        if h - lead <= 6u64 && (h == n || bytes[h] == 32u8 || bytes[h] == 9u8) {
+            push_span(mut out, 0u32, n.to_u32(), .Heading)
+            return (0u8, 0u8)
+        }
+    }
+    // Blockquote: > ...
+    if lead < n && bytes[lead] == 62u8 {
+        push_span(mut out, 0u32, n.to_u32(), .Comment)
+        return (0u8, 0u8)
+    }
+
+    // Inline code, links, bold/emphasis.
+    let i: u64 = lead
+    while i < n {
+        let c: u8 = bytes[i]
+        if c == 96u8 {
+            let start: u64 = i
+            i += 1u64
+            while i < n && bytes[i] != 96u8 { i += 1u64 }
+            if i < n { i += 1u64 }
+            push_span(mut out, start.to_u32(), i.to_u32(), .Str)
+            continue
+        }
+        if c == 91u8 {
+            // [label](url)
+            let start: u64 = i
+            let j: u64 = i + 1u64
+            while j < n && bytes[j] != 93u8 { j += 1u64 }
+            if j + 1u64 < n && bytes[j] == 93u8 && bytes[j + 1u64] == 40u8 {
+                let k: u64 = j + 2u64
+                while k < n && bytes[k] != 41u8 { k += 1u64 }
+                if k < n {
+                    push_span(mut out, start.to_u32(), (k + 1u64).to_u32(), .Link)
+                    i = k + 1u64
+                    continue
+                }
+            }
+        }
+        if (c == 104u8 && (eq_ascii_ci_at(line, i, "https://") || eq_ascii_ci_at(line, i, "http://"))) {
+            let start: u64 = i
+            while i < n && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 41u8 && bytes[i] != 62u8 {
+                i += 1u64
+            }
+            push_span(mut out, start.to_u32(), i.to_u32(), .Link)
+            continue
+        }
+        if c == 42u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+            let start: u64 = i
+            let j: u64 = i + 2u64
+            while j + 1u64 < n && !(bytes[j] == 42u8 && bytes[j + 1u64] == 42u8) { j += 1u64 }
+            if j + 1u64 < n {
+                push_span(mut out, start.to_u32(), (j + 2u64).to_u32(), .Keyword)
+                i = j + 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    (0u8, 0u8)
+}
+
+// --- Table-driven lexer for Java, C#, Go, PHP, Ruby, PowerShell, Lua, Zig ---
+
+priv fn table_has_keyword(kind: HlKind, w: str) -> bool {
+    match kind {
+        .Java => w == "abstract" || w == "assert" || w == "boolean" || w == "byte" || w == "char"
+            || w == "class" || w == "const" || w == "double" || w == "enum" || w == "extends"
+            || w == "final" || w == "float" || w == "implements" || w == "instanceof" || w == "int"
+            || w == "interface" || w == "long" || w == "native" || w == "new" || w == "null"
+            || w == "private" || w == "protected" || w == "public" || w == "record" || w == "sealed"
+            || w == "short" || w == "static" || w == "super" || w == "synchronized" || w == "this"
+            || w == "throws" || w == "transient" || w == "true" || w == "false" || w == "var"
+            || w == "void" || w == "volatile",
+        .CSharp => w == "abstract" || w == "async" || w == "base" || w == "bool" || w == "byte"
+            || w == "char" || w == "checked" || w == "class" || w == "const" || w == "decimal"
+            || w == "delegate" || w == "double" || w == "enum" || w == "event" || w == "explicit"
+            || w == "extern" || w == "false" || w == "fixed" || w == "float" || w == "implicit"
+            || w == "int" || w == "interface" || w == "internal" || w == "is" || w == "lock"
+            || w == "long" || w == "namespace" || w == "new" || w == "null" || w == "object"
+            || w == "operator" || w == "out" || w == "override" || w == "params" || w == "partial"
+            || w == "private" || w == "protected" || w == "public" || w == "readonly" || w == "record"
+            || w == "ref" || w == "sbyte" || w == "sealed" || w == "short" || w == "sizeof"
+            || w == "static" || w == "string" || w == "struct" || w == "this" || w == "true"
+            || w == "typeof" || w == "uint" || w == "ulong" || w == "unchecked" || w == "unsafe"
+            || w == "ushort" || w == "var" || w == "virtual" || w == "void" || w == "volatile",
+        .Go => w == "chan" || w == "const" || w == "false" || w == "func" || w == "go"
+            || w == "interface" || w == "iota" || w == "map" || w == "nil" || w == "range"
+            || w == "struct" || w == "true" || w == "type" || w == "var" || w == "string"
+            || w == "int" || w == "int64" || w == "uint64" || w == "bool" || w == "byte" || w == "error",
+        .Php => w == "abstract" || w == "and" || w == "array" || w == "callable" || w == "class"
+            || w == "clone" || w == "const" || w == "declare" || w == "echo" || w == "empty"
+            || w == "enum" || w == "eval" || w == "extends" || w == "false" || w == "final"
+            || w == "fn" || w == "function" || w == "global" || w == "implements" || w == "instanceof"
+            || w == "interface" || w == "isset" || w == "list" || w == "namespace" || w == "new"
+            || w == "null" || w == "or" || w == "print" || w == "private" || w == "protected"
+            || w == "public" || w == "readonly" || w == "static" || w == "trait" || w == "true"
+            || w == "unset" || w == "var" || w == "xor",
+        .Ruby => w == "alias" || w == "and" || w == "class" || w == "def" || w == "defined"
+            || w == "false" || w == "module" || w == "nil" || w == "not" || w == "or"
+            || w == "redo" || w == "retry" || w == "self" || w == "super" || w == "true"
+            || w == "undef" || w == "attr_reader" || w == "attr_writer" || w == "attr_accessor"
+            || w == "private" || w == "protected" || w == "public",
+        .PowerShell => std.text.eq_ignore_ascii_case(w, "function") || std.text.eq_ignore_ascii_case(w, "param")
+            || std.text.eq_ignore_ascii_case(w, "class") || std.text.eq_ignore_ascii_case(w, "enum")
+            || std.text.eq_ignore_ascii_case(w, "filter") || std.text.eq_ignore_ascii_case(w, "process")
+            || std.text.eq_ignore_ascii_case(w, "local") || std.text.eq_ignore_ascii_case(w, "global")
+            || std.text.eq_ignore_ascii_case(w, "script") || std.text.eq_ignore_ascii_case(w, "trap"),
+        .Lua => w == "and" || w == "false" || w == "function" || w == "local" || w == "nil"
+            || w == "not" || w == "or" || w == "repeat" || w == "true",
+        .Zig => w == "align" || w == "allowzero" || w == "and" || w == "anyframe" || w == "anytype"
+            || w == "asm" || w == "async" || w == "comptime" || w == "const" || w == "enum"
+            || w == "error" || w == "extern" || w == "false" || w == "fn" || w == "inline"
+            || w == "linksection" || w == "noalias" || w == "nosuspend" || w == "null"
+            || w == "opaque" || w == "or" || w == "orelse" || w == "packed" || w == "pub"
+            || w == "resume" || w == "struct" || w == "suspend" || w == "test" || w == "threadlocal"
+            || w == "true" || w == "undefined" || w == "union" || w == "unreachable" || w == "var"
+            || w == "volatile",
+        _ => false,
+    }
+}
+
+priv fn lex_table_line(kind: HlKind, in_block_in: u8, str_delim_in: u8, line: str, emit: bool, mut out: Vec<Span>) -> (u8, u8) {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len
+    let i: u64 = 0u64
+    let in_block: u8 = in_block_in
+    let str_delim: u8 = str_delim_in
+
+    let slash_line_cmt: bool = kind is .Java | .CSharp | .Go | .Php | .Zig
+    let hash_line_cmt: bool = kind is .Php | .Ruby | .PowerShell
+    let dash_line_cmt: bool = kind == .Lua
+    let c_block_cmt: bool = kind is .Java | .CSharp | .Go | .Php
+    let ps_block_cmt: bool = kind == .PowerShell
+    let has_backtick_str: bool = kind == .Go
+
+    while i < n {
+        // Inside multi-line block comment
+        if in_block == 1u8 {
+            let start: u64 = i
+            while i < n {
+                if ps_block_cmt && bytes[i] == 35u8 && i + 1u64 < n && bytes[i + 1u64] == 62u8 {
+                    i += 2u64
+                    in_block = 0u8
+                    break
+                }
+                if !ps_block_cmt && bytes[i] == 42u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+                    i += 2u64
+                    in_block = 0u8
+                    break
+                }
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Comment) }
+            continue
+        }
+
+        // Inside multi-line raw/backtick string
+        if str_delim != 0u8 {
+            let start: u64 = i
+            while i < n {
+                if bytes[i] == str_delim {
+                    i += 1u64
+                    str_delim = 0u8
+                    break
+                }
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Str) }
+            continue
+        }
+
+        let c: u8 = bytes[i]
+        if c == 32u8 || c == 9u8 {
+            i += 1u64
+            continue
+        }
+
+        // Line comments
+        if slash_line_cmt && c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+            if emit { push_span(mut out, i.to_u32(), n.to_u32(), .Comment) }
+            break
+        }
+        if hash_line_cmt && c == 35u8 {
+            if emit { push_span(mut out, i.to_u32(), n.to_u32(), .Comment) }
+            break
+        }
+        if dash_line_cmt && c == 45u8 && i + 1u64 < n && bytes[i + 1u64] == 45u8 {
+            if emit { push_span(mut out, i.to_u32(), n.to_u32(), .Comment) }
+            break
+        }
+
+        // Block comments
+        if c_block_cmt && c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+            let start: u64 = i
+            i += 2u64
+            in_block = 1u8
+            while i < n {
+                if bytes[i] == 42u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+                    i += 2u64
+                    in_block = 0u8
+                    break
+                }
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Comment) }
+            continue
+        }
+        if ps_block_cmt && c == 60u8 && i + 1u64 < n && bytes[i + 1u64] == 35u8 {
+            let start: u64 = i
+            i += 2u64
+            in_block = 1u8
+            while i < n {
+                if bytes[i] == 35u8 && i + 1u64 < n && bytes[i + 1u64] == 62u8 {
+                    i += 2u64
+                    in_block = 0u8
+                    break
+                }
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Comment) }
+            continue
+        }
+
+        // Strings
+        if c == 34u8 || c == 39u8 || (has_backtick_str && c == 96u8) {
+            let start: u64 = i
+            let q: u8 = c
+            i += 1u64
+            let closed: bool = false
+            while i < n {
+                if q != 96u8 && bytes[i] == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if bytes[i] == q {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed && q == 96u8 {
+                str_delim = 96u8
+            }
+            if emit { emit_string_with_escapes(line, start, i, q != 96u8, mut out) }
+            continue
+        }
+
+        // Annotations / directives (@Override, @import in Zig, #region in C#)
+        if (c == 64u8 && (kind is .Java | .Zig)) || (c == 35u8 && kind == .CSharp) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_ident_cont(bytes[i]) { i += 1u64 }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Meta) }
+            continue
+        }
+
+        // Numbers
+        if std.text.is_ascii_digit(c) {
+            let start: u64 = i
+            while i < n && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == 95u8 || bytes[i] == 46u8) {
+                i += 1u64
+            }
+            if emit { push_span(mut out, start.to_u32(), i.to_u32(), .Number) }
+            continue
+        }
+
+        // Identifiers and keywords
+        if is_ident_start(c) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_ident_cont(bytes[i]) { i += 1u64 }
+            if emit {
+                let word: view str = line[start..i]
+                let t: Tone = if bytes[start] == 36u8 && (kind is .Php | .PowerShell) {
+                    .Variable
+                } else if is_control_kw(word) {
+                    .Control
+                } else if table_has_keyword(kind, word) {
+                    .Keyword
+                } else {
+                    classify_ident(line, start, i)
+                }
+                push_span(mut out, start.to_u32(), i.to_u32(), t)
+            }
+            continue
+        }
+
+        if emit { push_span(mut out, i.to_u32(), (i + 1u64).to_u32(), .Operator) }
+        i += 1u64
+    }
+    (in_block, str_delim)
+}
+
+priv fn lex_one_line(
+    kind: HlKind,
+    state: LexState,
+    line: str,
+    mut scratch: Vec<syntax.Span>,
+    emit: bool,
+    mut out: Vec<Span>,
+) -> LexState {
+    match state {
+        .Plain => .Plain,
+        .Syntax { lex } => {
+            let lex_mut: syntax.Lexer = lex
+            let next_lex: syntax.Lexer = lex_syntax_line(mut lex_mut, line, mut scratch, emit, mut out)
+            .Syntax { lex: next_lex }
+        },
+        .Html { mode, sub } => {
+            let sub_mut: syntax.Lexer = sub
+            let (nm, nsub) = lex_html_line(mode, mut sub_mut, line, mut scratch, emit, mut out)
+            .Html { mode: nm, sub: nsub }
+        },
+        .Css { in_block } => {
+            let nb: bool = lex_css_line(in_block, kind == .Scss, line, emit, mut out)
+            .Css { in_block: nb }
+        },
+        .Md { fence_ch, fence_len } => {
+            let (nc, nl) = lex_markdown_line(fence_ch, fence_len, line, emit, mut out)
+            .Md { fence_ch: nc, fence_len: nl }
+        },
+        .Table { in_block, str_delim } => {
+            let (nb, ns) = lex_table_line(kind, in_block, str_delim, line, emit, mut out)
+            .Table { in_block: nb, str_delim: ns }
+        },
+    }
+}
+
+priv fn choose_highlighter(path: str) -> (HlKind, LexState) {
+    let ext: str = path_ext_lower(path)
+    if ext == "vue" || ext == "html" || ext == "htm" || ext == "xml" || ext == "svg" {
+        return (.Html, .Html { mode: 0u8, sub: syntax.start("ts") })
+    }
+    if ext == "css" {
+        return (.Css, .Css { in_block: false })
+    }
+    if ext == "scss" || ext == "less" || ext == "sass" {
+        return (.Scss, .Css { in_block: false })
+    }
+    if ext == "md" || ext == "markdown" || ext == "mdx" {
+        return (.Markdown, .Md { fence_ch: 0u8, fence_len: 0u8 })
+    }
+    if ext == "java" { return (.Java, .Table { in_block: 0u8, str_delim: 0u8 }) }
+    if ext == "cs" { return (.CSharp, .Table { in_block: 0u8, str_delim: 0u8 }) }
+    if ext == "go" { return (.Go, .Table { in_block: 0u8, str_delim: 0u8 }) }
+    if ext == "php" { return (.Php, .Table { in_block: 0u8, str_delim: 0u8 }) }
+    if ext == "rb" || ext == "rake" || ext == "gemspec" { return (.Ruby, .Table { in_block: 0u8, str_delim: 0u8 }) }
+    if ext == "ps1" || ext == "psm1" || ext == "psd1" { return (.PowerShell, .Table { in_block: 0u8, str_delim: 0u8 }) }
+    if ext == "lua" { return (.Lua, .Table { in_block: 0u8, str_delim: 0u8 }) }
+    if ext == "zig" { return (.Zig, .Table { in_block: 0u8, str_delim: 0u8 }) }
+
+    // Map known extensions to Blood's `syntax` package.
+    let syn_name: str = if ext == "pyi" { "py" }
+        else if ext == "makefile" || ext == "dockerfile" || ext == "env" || ext == "bashrc" || ext == "zshrc" { "sh" }
+        else { ext }
+    let lex: syntax.Lexer = syntax.start(syn_name)
+    if lex.language != .Plain {
+        return (.Syntax, .Syntax { lex })
+    }
+    (.Plain, .Plain)
+}
+
+pub fn Highlighter.new(path: str) -> Highlighter {
+    let (kind, init_state) = choose_highlighter(path)
+    Highlighter {
+        kind,
+        init_state,
+        states: [init_state],
+        dirty_from: 1u32,
+        dirty_end: 0u32,
+        scratch: [],
+    }
+}
+
+pub fn Highlighter.changed(mut h: Highlighter, first: u32, old_count: u32, new_count: u32) {
+    if h.kind == .Plain { return }
+    let n: u64 = h.states.len()
+    if n == 0u64 {
+        h.states.push(h.init_state)
+        h.dirty_from = 1u32
+        h.dirty_end = 0u32
+        return
+    }
+    let f64: u64 = first.to_u64()
+    if f64 >= n { return }
+
+    let old_tail: u64 = f64 + old_count.to_u64()
+    let new_tail: u64 = f64 + new_count.to_u64()
+
+    if old_count != new_count {
+        if old_tail >= n {
+            // Change extends to or past cached end: truncate cache at `first + 1`.
+            let keep: u64 = if f64 + 1u64 < n { f64 + 1u64 } else { n }
+            h.states.truncate(keep)
+        } else if new_count > old_count {
+            let delta: u64 = (new_count - old_count).to_u64()
+            h.states.reserve(delta)
+            let k: u64 = 0u64
+            while k < delta {
+                h.states.push(h.init_state)
+                k += 1u64
+            }
+            // Shift tail right from the back.
+            let src: u64 = n
+            while src > old_tail {
+                src -= 1u64
+                h.states[src + delta] = h.states[src]
+            }
+        } else {
+            let delta: u64 = (old_count - new_count).to_u64()
+            let src: u64 = old_tail
+            while src < n {
+                h.states[src - delta] = h.states[src]
+                src += 1u64
+            }
+            h.states.truncate(n - delta)
+        }
+        // Shift existing dirty_end if it was past old_tail.
+        let de64: u64 = h.dirty_end.to_u64()
+        if de64 > old_tail {
+            h.dirty_end = (de64 - old_tail + new_tail).to_u32()
+        }
+    }
+
+    if h.states.is_empty() {
+        h.states.push(h.init_state)
+    } else {
+        h.states[0u64] = h.init_state
+    }
+
+    let cur_n: u32 = h.states.len().to_u32()
+    let check_at: u32 = if first + new_count == 0u32 {
+        1u32
+    } else if new_count == 0u32 {
+        first
+    } else {
+        first + 1u32
+    }
+    let clamped_check: u32 = if check_at > cur_n { cur_n } else if check_at < 1u32 { 1u32 } else { check_at }
+    if clamped_check < h.dirty_from {
+        h.dirty_from = clamped_check
+    }
+    let min_end: u32 = if new_tail.to_u32() > 1u32 { new_tail.to_u32() } else { 1u32 }
+    let clamped_end: u32 = if min_end > cur_n { cur_n } else { min_end }
+    if clamped_end > h.dirty_end {
+        h.dirty_end = clamped_end
+    }
+}
+
+pub fn Highlighter.line(mut h: Highlighter, b: Buffer, ix: u32, mut out: Vec<Span>) {
+    out.clear()
+    let lc: u32 = b.line_count()
+    if ix >= lc || h.kind == .Plain { return }
+
+    if h.states.is_empty() {
+        h.states.push(h.init_state)
+        h.dirty_from = 1u32
+        h.dirty_end = 0u32
+    }
+
+    // 1. Re-lex dirty region forward until state converges or passes `ix`.
+    if h.dirty_from <= ix && h.dirty_from.to_u64() < h.states.len() {
+        let cur: u32 = h.dirty_from - 1u32
+        let st: LexState = h.states[cur.to_u64()]
+        let cached_len: u32 = h.states.len().to_u32()
+        let converged: bool = false
+        while cur < ix && cur + 1u32 < cached_len {
+            st = lex_one_line(h.kind, st, b.line(cur), mut h.scratch, false, mut out)
+            let next_ix: u32 = cur + 1u32
+            if next_ix >= h.dirty_end && h.states[next_ix.to_u64()] == st {
+                converged = true
+                break
+            }
+            h.states[next_ix.to_u64()] = st
+            cur = next_ix
+        }
+        if converged {
+            h.dirty_from = cached_len
+            h.dirty_end = 0u32
+        } else {
+            h.dirty_from = cur + 1u32
+            if h.dirty_from > h.dirty_end {
+                h.dirty_end = h.dirty_from
+            }
+        }
+    }
+
+    // 2. Extend cached states forward if `ix` is beyond what has ever been lexed.
+    let cached_n: u32 = h.states.len().to_u32()
+    if ix >= cached_n {
+        let target: u64 = ix.to_u64() + 1u64
+        if target > h.states.len() {
+            h.states.reserve(target - h.states.len())
+        }
+        let cur: u32 = cached_n - 1u32
+        let st: LexState = h.states[cur.to_u64()]
+        while cur < ix {
+            st = lex_one_line(h.kind, st, b.line(cur), mut h.scratch, false, mut out)
+            h.states.push(st)
+            cur += 1u32
+        }
+        if h.dirty_from == cached_n {
+            h.dirty_from = h.states.len().to_u32()
+        }
+    }
+
+    // 3. Lex target line `ix` with emission, and opportunistically cache `ix + 1`.
+    let start_st: LexState = h.states[ix.to_u64()]
+    let end_st: LexState = lex_one_line(h.kind, start_st, b.line(ix), mut h.scratch, true, mut out)
+    let next_ix: u32 = ix + 1u32
+    if next_ix.to_u64() == h.states.len() {
+        h.states.push(end_st)
+        if h.dirty_from == next_ix {
+            h.dirty_from = next_ix + 1u32
+        }
+    } else if next_ix == h.dirty_from && next_ix.to_u64() < h.states.len() {
+        if next_ix >= h.dirty_end && h.states[next_ix.to_u64()] == end_st {
+            h.dirty_from = h.states.len().to_u32()
+            h.dirty_end = 0u32
+        } else {
+            h.states[next_ix.to_u64()] = end_st
+            h.dirty_from = next_ix + 1u32
+            if h.dirty_from > h.dirty_end {
+                h.dirty_end = h.dirty_from
+            }
+        }
+    }
+}

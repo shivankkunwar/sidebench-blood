@@ -1,0 +1,141 @@
+/// What to start in a new terminal, and how the shell tells us where it is (OSC 7).
+namespace sidebench
+
+pub struct Launch {
+    program: str
+    args: Vec<str>
+    env: Vec<(str, str)>
+}
+
+/// Wraps the user's PowerShell prompt, after their profile, so every prompt reports the folder.
+const PWSH_HOOK: str = "$$global:__sbPrompt = $$function:prompt; function global:prompt { $$l = $$executionContext.SessionState.Path.CurrentLocation; if ($$l.Provider.Name -eq 'FileSystem') { [Console]::Write([string][char]27 + ']7;file://localhost/' + ($$l.ProviderPath -replace '\\\\','/') + [char]7) }; & $$global:__sbPrompt }"
+const BASH_HOOK: str = "printf '\\e]7;file://%s%s\\a' \"$$HOSTNAME\" \"$$PWD\""
+
+pub fn on_windows() -> bool { std.os.target_os() == 2u8 }
+pub fn on_mac() -> bool { std.os.target_os() == 1u8 }
+
+pub fn default_shell() -> Launch needs { std.sys.Env, std.sys.Fs } {
+    let l = Launch { program: "", args: Vec.new<str>(), env: Vec.new<(str, str)>() }
+    if on_windows() {
+        l.program = if on_path("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" }
+        for a in ["-NoLogo", "-NoExit", "-Command", PWSH_HOOK] { l.args.push(a.clone()) }
+        return l
+    }
+    l.program = match std.sys.Env.var_non_empty("SHELL") { .Some(s) => s, .None => "/bin/sh" }
+    l.args.push("-l")
+    if l.program.ends_with("bash") {
+        l.env.push(("PROMPT_COMMAND", BASH_HOOK.clone()))
+    } else if l.program.ends_with("zsh") {
+        if zsh_hook_dir() is .Some(dir) { l.env.push(("ZDOTDIR", dir)) }
+    }
+    if std.sys.Env.var_non_empty("LANG") is .None { l.env.push(("LANG", "en_US.UTF-8")) }
+    l
+}
+
+fn on_path(exe: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(";") {
+        if !dir.is_empty() && is_file("${dir}\\${exe}") { return true }
+    }
+    false
+}
+
+pub fn is_file(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(p)?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+pub fn is_dir(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(p)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// What to type into a fresh terminal for a pinned command. `claude` picks up its last session.
+pub fn startup_line(cmd: str) -> str {
+    let c = cmd.trim()
+    if c.is_empty() { "" } else if c == "claude" { "claude --continue\r" } else { "${c}\r" }
+}
+
+/// `file://host/C:/x/y` becomes `C:\x\y` on Windows and `/x/y` elsewhere.
+pub fn parse_osc7(data: str) -> Option<str> {
+    let slash = (data.find("file://") ?? return .None) + 7u64
+    while slash < data.len() && data.byte(slash) != 47u8 { slash += 1u64 }
+    if slash >= data.len() { return .None }
+    let out = undo_percent(data[slash..data.len()].trim())
+    let drive = out.len() >= 3u64 && out.byte(2u64) == 58u8 && lower(out.byte(1u64)) >= 97u8 && lower(out.byte(1u64)) <= 122u8
+    .Some(if drive { win_path(out) } else { out.clone() })
+}
+
+fn hex_of(b: u8) -> Option<u8> {
+    let c = lower(b)
+    if digit(c) { .Some(c - 48u8) } else if c >= 97u8 && c <= 102u8 { .Some(c - 87u8) } else { .None }
+}
+
+/// Undo %XX. Text that would not be valid afterwards stays as it was: some shells do not encode.
+fn undo_percent(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37u8 && i + 2u64 < s.len() {
+            let h = hex_of(s.byte(i + 1u64)) ?? 255u8
+            let l = hex_of(s.byte(i + 2u64)) ?? 255u8
+            if h < 16u8 && l < 16u8 {
+                out.push_byte(h * 16u8 + l)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// `/C:/x` as `C:\x`.
+fn win_path(p: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.len())
+    for i in 1u64..p.len() { out.push_byte(if p.byte(i) == 47u8 { 92u8 } else { p.byte(i) }) }
+    if out.len() == 2u64 { out.push_byte(92u8) }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Same folder? Ignores a trailing slash, and case on Windows drives.
+pub fn same_path(a: str, b: str) -> bool {
+    let x = tidy(a)
+    let y = tidy(b)
+    if x == y { return true }
+    x.len() > 1u64 && x.byte(1u64) == 58u8 && std.text.ascii_lower_str(x) == std.text.ascii_lower_str(y)
+}
+fn tidy(p: str) -> str {
+    let end = p.len()
+    while end > 3u64 && (p.byte(end - 1u64) == 47u8 || p.byte(end - 1u64) == 92u8) { end -= 1u64 }
+    p[0u64..end].clone()
+}
+
+/// A path printed by a tool, made relative to the space when it lies inside it.
+pub fn link_path(raw: str, cwd: str) -> str {
+    let p = raw.replace("\\", "/")
+    if p.starts_with("./") { p = p[2u64..p.len()].clone() }
+    let root = cwd.replace("\\", "/")
+    while root.ends_with("/") { root = root[0u64..root.len() - 1u64].clone() }
+    root.push("/")
+    let inside_it = std.text.ascii_lower_str(p).starts_with(std.text.ascii_lower_str(root))
+    if inside_it { p[root.len()..p.len()].clone() } else { p }
+}
+
+/// zsh start files that load the user's own files, then add the OSC 7 hook.
+fn zsh_hook_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    if tmp.ends_with("/") { tmp = tmp[0u64..tmp.len() - 1u64].clone() }
+    let dir = "${tmp}/sidebench-zsh"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+            let body = "_sb=$$ZDOTDIR; ZDOTDIR=$${SIDEBENCH_USER_ZDOTDIR:-$$HOME}; [ -f \"$$ZDOTDIR/${name}\" ] && . \"$$ZDOTDIR/${name}\"; SIDEBENCH_USER_ZDOTDIR=$$ZDOTDIR; ZDOTDIR=$$_sb\n"
+            if name == ".zshrc" {
+                body.push("__sb_osc7() { printf '\\e]7;file://%s%s\\a' \"$${HOST:-localhost}\" \"$$PWD\"; }\nautoload -Uz add-zsh-hook && add-zsh-hook precmd __sb_osc7\n")
+            }
+            if name == ".zlogin" { body.push("ZDOTDIR=$$SIDEBENCH_USER_ZDOTDIR\n") }
+            std.sys.Fs.write_atomic("${dir}/${name}", std.bytes.of_str(body).view_of())?
+        }
+        .Some(dir)
+    } catch { std.sys.IoError { .. } => .None }
+}

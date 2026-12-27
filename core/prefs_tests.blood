@@ -1,0 +1,50 @@
+namespace core
+
+test "prefs load missing or broken file and clamp rounding persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-prefs-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = std.path.join(tmp.path(), "sub/prefs.json")
+
+        // Missing file -> empty, fallback returned, clean save_if_dirty writes nothing.
+        let p = Prefs.load(path)
+        assert p.get("sidebar", 240.0f32, 160.0f32, 480.0f32) == 240.0f32
+        p.save_if_dirty()?
+        assert !std.sys.Fs.exists(path)?
+
+        // Set rounds to 2 decimals and marks dirty; NaN/Inf ignored.
+        p.set("sidebar", 312.456f32)
+        p.set("tiny", 50.0f32)
+        p.set("huge", 900.0f32)
+        p.set("bad_nan", std.f32.NAN)
+        p.set("bad_inf", std.f32.INFINITY)
+        assert p.get("sidebar", 240.0f32, 160.0f32, 480.0f32) == 312.46f32
+        assert p.get("tiny", 240.0f32, 160.0f32, 480.0f32) == 160.0f32
+        assert p.get("huge", 240.0f32, 160.0f32, 480.0f32) == 480.0f32
+        assert p.get("bad_nan", 240.0f32, 160.0f32, 480.0f32) == 240.0f32
+        assert p.get("bad_inf", 240.0f32, 160.0f32, 480.0f32) == 240.0f32
+
+        p.save_if_dirty()?
+        assert std.sys.Fs.exists(path)?
+
+        // Reload roundtrip
+        let p2 = Prefs.load(path)
+        assert p2.get("sidebar", 0.0f32, 0.0f32, 1000.0f32) == 312.46f32
+
+        // Broken JSON yields empty without failing
+        std.sys.Fs.write(path, std.bytes.of_str("not valid json {{{"))?
+        let p3 = Prefs.load(path)
+        assert p3.get("sidebar", 200.0f32, 100.0f32, 400.0f32) == 200.0f32
+    }
+}
+
+test "config_dir matches platform app config path" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/custom/xdg")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert config_dir() == "/custom/xdg/dev.sidebench.desktop"
+
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        assert config_dir() == "/home/tester/.config/dev.sidebench.desktop"
+    }
+}

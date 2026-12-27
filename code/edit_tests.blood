@@ -1,0 +1,214 @@
+namespace code
+
+test "move_caret: horizontal, word, LineStart toggle, goal col, MatchingBracket" {
+    let b = Buffer.new("  hello world\nshort\n  longer line here")
+    // LineStart toggles between first non-space (col 2) and col 0
+    b.set_sel(Sel { anchor: Pos { line: 0u32, col: 7u32 }, head: Pos { line: 0u32, col: 7u32 } })
+    move_caret(mut b, .LineStart, false)
+    assert b.main().head == Pos { line: 0u32, col: 2u32 }
+    move_caret(mut b, .LineStart, false)
+    assert b.main().head == Pos { line: 0u32, col: 0u32 }
+    move_caret(mut b, .LineStart, false)
+    assert b.main().head == Pos { line: 0u32, col: 2u32 }
+
+    // WordRight / WordLeft
+    move_caret(mut b, .WordRight, false)
+    assert b.main().head == Pos { line: 0u32, col: 7u32 }
+    move_caret(mut b, .WordRight, false)
+    assert b.main().head == Pos { line: 0u32, col: 13u32 }
+    move_caret(mut b, .WordLeft, false)
+    assert b.main().head == Pos { line: 0u32, col: 8u32 }
+
+    // Goal column preserved across short middle line
+    b.set_sel(Sel { anchor: Pos { line: 0u32, col: 10u32 }, head: Pos { line: 0u32, col: 10u32 } })
+    move_caret(mut b, .Down, false)
+    assert b.main().head == Pos { line: 1u32, col: 5u32 }
+    move_caret(mut b, .Down, false)
+    assert b.main().head == Pos { line: 2u32, col: 10u32 }
+    move_caret(mut b, .Up, false)
+    move_caret(mut b, .Up, false)
+    assert b.main().head == Pos { line: 0u32, col: 10u32 }
+
+    // PageDown / DocStart / DocEnd / extend
+    move_caret(mut b, .DocEnd, true)
+    assert b.main().anchor == Pos { line: 0u32, col: 10u32 }
+    assert b.main().head == Pos { line: 2u32, col: 18u32 }
+    move_caret(mut b, .Left, false)
+    assert b.main().head == Pos { line: 0u32, col: 10u32 }
+    assert b.main().is_empty()
+}
+
+test "insert: closeBrackets, type-over, wrap selection, undo grouping" {
+    let b = Buffer.new("")
+    insert(mut b, "(", 100u64)
+    assert b.equals("()")
+    assert b.main().head == Pos { line: 0u32, col: 1u32 }
+
+    insert(mut b, "a", 200u64)
+    insert(mut b, "b", 300u64)
+    assert b.equals("(ab)")
+    // Type over closing paren
+    insert(mut b, ")", 400u64)
+    assert b.equals("(ab)")
+    assert b.main().head == Pos { line: 0u32, col: 4u32 }
+
+    // Typing within 500ms groups into one undo step
+    assert b.undo()
+    assert b.equals("")
+
+    // Wrap selection with quotes
+    let b2 = Buffer.new("hello")
+    select_all(mut b2)
+    insert(mut b2, "\"", 1000u64)
+    assert b2.equals("\"hello\"")
+    assert b2.selected_text() == "hello"
+
+    // Don't auto-close apostrophe after word character ("don't")
+    let b3 = Buffer.new("don")
+    move_caret(mut b3, .LineEnd, false)
+    insert(mut b3, "'", 1000u64)
+    assert b3.equals("don'")
+
+    // Typing after >500ms creates a separate undo step
+    let b4 = Buffer.new("")
+    insert(mut b4, "a", 100u64)
+    insert(mut b4, "b", 200u64)
+    insert(mut b4, "c", 900u64)
+    assert b4.equals("abc")
+    assert b4.undo()
+    assert b4.equals("ab")
+    assert b4.undo()
+    assert b4.equals("")
+}
+
+test "newline: indent, after opener, split brace pair" {
+    let b = Buffer.new("  fn f() {}")
+    b.set_sel(Sel { anchor: Pos { line: 0u32, col: 10u32 }, head: Pos { line: 0u32, col: 10u32 } })
+    newline(mut b, 100u64)
+    assert b.equals("  fn f() {\n    \n  }")
+    assert b.main().head == Pos { line: 1u32, col: 4u32 }
+
+    let b2 = Buffer.new("    if ok:")
+    move_caret(mut b2, .LineEnd, false)
+    newline(mut b2, 200u64)
+    assert b2.equals("    if ok:\n        ")
+    assert b2.main().head == Pos { line: 1u32, col: 8u32 }
+}
+
+test "delete_back: pair, indent level, grapheme; delete_forward and word deletes" {
+    let b = Buffer.new("    x\n    ()")
+    b.set_sel(Sel { anchor: Pos { line: 1u32, col: 5u32 }, head: Pos { line: 1u32, col: 5u32 } })
+    delete_back(mut b, 100u64)
+    assert b.equals("    x\n    ")
+    assert b.main().head == Pos { line: 1u32, col: 4u32 }
+
+    // Leading spaces drop by one indent level (detected 4 spaces from line 0)
+    delete_back(mut b, 700u64)
+    assert b.equals("    x\n")
+
+    let b2 = Buffer.new("alpha beta gamma")
+    b2.set_sel(Sel { anchor: Pos { line: 0u32, col: 6u32 }, head: Pos { line: 0u32, col: 6u32 } })
+    delete_word_forward(mut b2)
+    assert b2.equals("alpha  gamma")
+    delete_word_back(mut b2)
+    assert b2.equals(" gamma")
+    delete_forward(mut b2, 100u64)
+    assert b2.equals("gamma")
+}
+
+test "indent, dedent, toggle_comment, move_lines, copy_lines, delete_line" {
+    let b = Buffer.new("a\nb\nc")
+    select_all(mut b)
+    indent(mut b)
+    assert b.equals("  a\n  b\n  c")
+    toggle_comment(mut b, "main.rs")
+    assert b.equals("  // a\n  // b\n  // c")
+    toggle_comment(mut b, "main.rs")
+    assert b.equals("  a\n  b\n  c")
+    dedent(mut b)
+    assert b.equals("a\nb\nc")
+
+    // Python '#' comments and HTML block comments
+    let bp = Buffer.new("x = 1\ny = 2")
+    select_all(mut bp)
+    toggle_comment(mut bp, "script.py")
+    assert bp.equals("# x = 1\n# y = 2")
+    toggle_comment(mut bp, "script.py")
+    assert bp.equals("x = 1\ny = 2")
+
+    let bh = Buffer.new("<div>hi</div>")
+    toggle_comment(mut bh, "index.html")
+    assert bh.equals("<!-- <div>hi</div> -->")
+    toggle_comment(mut bh, "index.html")
+    assert bh.equals("<div>hi</div>")
+
+    // move_lines and copy_lines
+    let bm = Buffer.new("one\ntwo\nthree")
+    bm.set_sel(Sel { anchor: Pos { line: 1u32, col: 1u32 }, head: Pos { line: 1u32, col: 1u32 } })
+    move_lines(mut bm, true)
+    assert bm.equals("two\none\nthree")
+    assert bm.main().head == Pos { line: 0u32, col: 1u32 }
+    move_lines(mut bm, false)
+    assert bm.equals("one\ntwo\nthree")
+    copy_lines(mut bm, false)
+    assert bm.equals("one\ntwo\ntwo\nthree")
+    assert bm.main().head == Pos { line: 2u32, col: 1u32 }
+    delete_line(mut bm)
+    assert bm.equals("one\ntwo\nthree")
+}
+
+test "multi-cursor edit, Ctrl+D select_next_occurrence, cut" {
+    let b = Buffer.new("foo bar\nfoo baz\nfoo")
+    b.set_sel(Sel { anchor: Pos { line: 0u32, col: 1u32 }, head: Pos { line: 0u32, col: 1u32 } })
+    select_next_occurrence(mut b)
+    assert b.sels().len == 1u64
+    assert b.selected_text() == "foo"
+    select_next_occurrence(mut b)
+    select_next_occurrence(mut b)
+    assert b.sels().len == 3u64
+    // A 4th Ctrl+D does not duplicate existing selections
+    select_next_occurrence(mut b)
+    assert b.sels().len == 3u64
+
+    insert(mut b, "qux", 100u64)
+    assert b.equals("qux bar\nqux baz\nqux")
+    assert b.undo()
+    assert b.equals("foo bar\nfoo baz\nfoo")
+
+    // Cut with empty selection cuts whole line
+    b.set_sel(Sel { anchor: Pos { line: 1u32, col: 2u32 }, head: Pos { line: 1u32, col: 2u32 } })
+    let cut_txt: str = cut(mut b)
+    assert cut_txt == "foo baz\n"
+    assert b.equals("foo bar\nfoo")
+}
+
+test "matching_brackets, fold_range, word_completions, apply_completion" {
+    let b = Buffer.new("fn main() {\n  let x = [1, (2 + 3)]\n}")
+    b.set_sel(Sel { anchor: Pos { line: 0u32, col: 10u32 }, head: Pos { line: 0u32, col: 10u32 } })
+    assert matching_brackets(b) == .Some((Pos { line: 0u32, col: 10u32 }, Pos { line: 2u32, col: 0u32 }))
+    move_caret(mut b, .MatchingBracket, false)
+    assert b.main().head == Pos { line: 2u32, col: 0u32 }
+
+    // Fold by indentation
+    let bf = Buffer.new("fn a():\n  line1\n  line2\n\nfn b():\n  end")
+    assert fold_range(bf, 0u32) == .Some((0u32, 2u32))
+    assert fold_range(bf, 1u32) is .None
+    assert fold_range(bf, 3u32) is .None
+    assert fold_range(bf, 4u32) == .Some((4u32, 5u32))
+
+    // Completions: buffer words + language keywords, closest first
+    let bc = Buffer.new("let alpha_far = 1\nlet alpha_near = 2\nalp")
+    bc.set_sel(Sel { anchor: Pos { line: 2u32, col: 3u32 }, head: Pos { line: 2u32, col: 3u32 } })
+    let comps = word_completions(bc, "app.rs", 5u64)
+    assert comps.len() >= 2u64
+    assert comps[0u64] == "alpha_near"
+    assert comps[1u64] == "alpha_far"
+    apply_completion(mut bc, comps[0u64])
+    assert bc.line(2u32) == "alpha_near"
+
+    // Keyword completion
+    let bk = Buffer.new("ret")
+    bk.set_sel(Sel { anchor: Pos { line: 0u32, col: 3u32 }, head: Pos { line: 0u32, col: 3u32 } })
+    let kcomps = word_completions(bk, "app.rs", 5u64)
+    assert kcomps.contains("return")
+}

@@ -1,0 +1,205 @@
+/// Runs the app from a script: `sidebench --headless --script steps.txt`. Every step goes through
+/// the same events as a real mouse and keyboard, on the frame that is really on screen.
+///
+///     click Source Control        the first button or text with this name (exact, then partial)
+///     dclick/rclick NAME          double and right click
+///     at X Y / rat X Y            click a position
+///     hover NAME / move X Y       move the pointer
+///     drag X0 Y0 X1 Y1            press, move, release
+///     wheel X Y DY                scroll
+///     type TEXT                   \n is Enter
+///     key alt+shift+g             any shortcut
+///     wait MS                     let time pass
+///     until TEXT / gone TEXT      wait until the screen shows it, or no longer does (15 s)
+///     shot FILE.png / dump        picture / all text with positions
+///     quit
+namespace sidebench
+
+const PATIENCE_NS: u64 = 15_000_000_000
+
+pub struct Driver { lines: Vec<str>, at: u64, wake: u64, give_up: u64, settle: u8 }
+
+pub enum Step { Go, Shot(str), Say(str), Stop(str) }
+
+pub fn Driver.new(script: str) -> Driver {
+    let d = Driver { lines: Vec.new<str>(), at: 0u64, wake: 0u64, give_up: 0u64, settle: 0u8 }
+    for l in script.split("\n") { d.lines.push(l.trim().clone()) }
+    d
+}
+
+pub fn Driver.step(mut s: Driver, mut d: Desk, now: u64) -> Step {
+    if now < s.wake { return .Go }
+    // Give the last step one more frame to show.
+    if s.settle > 0u8 { s.settle -= 1u8; d.app.dirty = true; return .Go }
+    if s.at >= s.lines.len() { return .Stop("") }
+    let line = s.lines[s.at].clone()
+    let where = "step ${s.at + 1u64} `${line}`"
+    if line.is_empty() || line.starts_with("#") { s.at += 1u64; return .Go }
+    let cut = line.find(" ") ?? line.len()
+    let word = line[0u64..cut].clone()
+    let rest = line[cut..line.len()].trim().clone()
+    if word == "until" || word == "gone" {
+        if s.give_up == 0u64 { s.give_up = now + PATIENCE_NS }
+        if d.shows(rest) == (word == "until") { s.give_up = 0u64; s.at += 1u64; return .Go }
+        return if now > s.give_up { .Stop("${where}: still waiting after 15 s. On screen:\n${d.dump()}") } else { .Go }
+    }
+    s.at += 1u64
+    s.settle = 1u8
+    let n = numbers(rest)
+    match word {
+        "wait" => s.wake = now + (if n.is_empty() { 0u64 } else { n[0u64].to_u64() }) * 1_000_000u64,
+        "shot" => { s.settle = 0u8; return .Shot(rest) }
+        "dump" => { s.settle = 0u8; return .Say(d.dump()) }
+        "quit" => return .Stop(""),
+        "type" => {
+            let first = true
+            for part in rest.split("\\n") {
+                if !first { d.press(KEY_ENTER, 0u32) }
+                first = false
+                for c in scalars(part) {
+                    if c == 32u32 && !(d.app.focus is .Term(_)) { d.press(KEY_SPACE, 0u32) } else { d.on_host(event(ui.engine.EV_TEXT, 0u32, 0i32, c.to_i32()), "") }
+                }
+            }
+        }
+        "key" => {
+            let (code, mods) = chord(rest, d.app.mac)
+            if code == 0i32 { return .Stop("${where}: unknown key") }
+            d.press(code, mods)
+        }
+        "wheel" => { if n.len() < 3u64 { return .Stop("${where}: needs X Y DY") }; d.point(n[0u64], n[1u64]); d.on_host(event(ui.engine.EV_SCROLL, 0u32, 0i32, (0.0 - n[2u64] * 16.0).to_i32()), "") }
+        "move" => { if n.len() < 2u64 { return .Stop("${where}: needs X Y") }; d.point(n[0u64], n[1u64]) }
+        "at" => { if n.len() < 2u64 { return .Stop("${where}: needs X Y") }; d.tap(n[0u64], n[1u64], 0u32, 1u32) }
+        "rat" => { if n.len() < 2u64 { return .Stop("${where}: needs X Y") }; d.tap(n[0u64], n[1u64], 1u32, 1u32) }
+        "drag" => {
+            if n.len() < 4u64 { return .Stop("${where}: needs X0 Y0 X1 Y1") }
+            d.point(n[0u64], n[1u64])
+            d.on_host(event(ui.engine.EV_DOWN, 0u32, px16(n[0u64]), px16(n[1u64])), "")
+            for k in 1u32..5u32 { let t = k.to_f32() / 4.0; d.point(n[0u64] + (n[2u64] - n[0u64]) * t, n[1u64] + (n[3u64] - n[1u64]) * t) }
+            d.on_host(event(ui.engine.EV_UP, 0u32, px16(n[2u64]), px16(n[3u64])), "")
+        }
+        "click" | "dclick" | "rclick" | "hover" => {
+            let .Some(p) = d.seek(rest) else { return .Stop("${where}: not on screen. On screen:\n${d.dump()}") }
+            if word == "hover" { d.point(p.0, p.1) } else { d.tap(p.0, p.1, if word == "rclick" { 1u32 } else { 0u32 }, if word == "dclick" { 2u32 } else { 1u32 }) }
+        }
+        _ => return .Stop("${where}: unknown step"),
+    }
+    .Go
+}
+
+/// The characters of `s` as code points.
+fn scalars(s: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i).to_u32()
+        let n = if b < 0x80u32 { 1u64 } else if b < 0xE0u32 { 2u64 } else if b < 0xF0u32 { 3u64 } else { 4u64 }
+        let c = if n == 1u64 { b } else { b & (0x7Fu32 >> n.to_u32()) }
+        for k in 1u64..n { if i + k < s.len() { c = (c << 6u32) | (s.byte(i + k).to_u32() & 63u32) } }
+        out.push(c)
+        i += n
+    }
+    out
+}
+
+fn px16(v: f32) -> i32 { (v * 16.0).to_i32() }
+fn event(kind: u32, mods: u32, a: i32, b: i32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a, b, t_ns: 0u64 } }
+
+pub fn Desk.point(mut d: Desk, x: f32, y: f32) { d.on_host(event(ui.engine.EV_MOVE, 0u32, px16(x), px16(y)), "") }
+pub fn Desk.press(mut d: Desk, code: i32, mods: u32) { d.on_host(event(ui.engine.EV_KEY, mods, code, 0i32), ""); d.on_host(event(ui.engine.EV_KEY_UP, mods, code, 0i32), "") }
+pub fn Desk.tap(mut d: Desk, x: f32, y: f32, button: u32, times: u32) {
+    d.point(x, y)
+    d.click_at = 0u64
+    let mods = button << ui.engine.BUTTON_SHIFT
+    for _ in 0u32..times {
+        d.on_host(event(ui.engine.EV_DOWN, mods, px16(x), px16(y)), "")
+        d.on_host(event(ui.engine.EV_UP, mods, px16(x), px16(y)), "")
+        // The second press must meet the frame the first one made.
+        d.draw()
+    }
+}
+
+fn number(s: str) -> f32 { (std.text.parse_i64(s) ?? 0i64).to_f32() }
+fn numbers(s: str) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    for w in s.split(" ") { if !w.is_empty() { out.push(number(w)) } }
+    out
+}
+
+/// `ctrl+shift+g` as key code and modifier bits. `main` is Alt, or Cmd on macOS.
+pub fn chord(s: str, mac: bool) -> (i32, u32) {
+    let mods = 0u32
+    let code = 0i32
+    for w in s.split("+") {
+        match w {
+            "main" => mods |= if mac { 1u32 } else { 4u32 },
+            "ctrl" | "cmd" => mods |= 1u32,
+            "shift" => mods |= 2u32,
+            "alt" => mods |= 4u32,
+            "enter" => code = KEY_ENTER,
+            "esc" => code = KEY_ESC,
+            "tab" => code = KEY_TAB,
+            "space" => code = KEY_SPACE,
+            "back" => code = KEY_BACK,
+            "delete" => code = KEY_DELETE,
+            "up" => code = KEY_UP,
+            "down" => code = KEY_DOWN,
+            "left" => code = KEY_LEFT,
+            "right" => code = KEY_RIGHT,
+            "home" => code = KEY_HOME,
+            "end" => code = KEY_END,
+            "pageup" => code = 63276i32,
+            "pagedown" => code = 63277i32,
+            "f3" => code = 63238i32,
+            "f5" => code = 63240i32,
+            _ => if w.len() == 1u64 { code = w.byte(0u64).to_i32() },
+        }
+    }
+    (code, mods)
+}
+
+fn mid(r: ui.Rect) -> (f32, f32) { (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// The middle of the topmost thing with this name: its label, its text, then a part of either.
+pub fn Desk.seek(d: Desk, name: str) -> Option<(f32, f32)> {
+    for exact in [true, false] {
+        for back in 1u64..d.frame.spots.len() + 1u64 {
+            let s = d.frame.spots[d.frame.spots.len() - back]
+            if s.r.w > 0.0 && s.r.h > 0.0 && same_name(d.frame.buf[s.off..s.off + s.len], name, exact) { return .Some(mid(s.r)) }
+        }
+        for back in 1u64..d.frame.marks.len() + 1u64 {
+            let k = d.frame.marks[d.frame.marks.len() - back]
+            if k.at.w > 0.0 && d.on_window(k.at) && same_name(d.frame.buf[k.off..k.off + k.len], name, exact) {
+                let w = if k.ink.align == .Left { std.f32.min(k.at.w, d.frame.width(d.frame.buf[k.off..k.off + k.len], k.ink)) } else { k.at.w }
+                return .Some((k.at.x + w / 2.0, k.at.y + k.at.h / 2.0))
+            }
+        }
+    }
+    .None
+}
+fn same_name(a: str, b: str, exact: bool) -> bool { if exact { a.trim() == b } else { a.contains(b) } }
+fn Desk.on_window(d: Desk, r: ui.Rect) -> bool { r.x < d.app.w && r.y < d.app.h && r.x + r.w > 0.0 && r.y + r.h > 0.0 }
+
+/// Is this text on screen, in the app or in a visible terminal?
+pub fn Desk.shows(d: Desk, what: str) -> bool { d.dump().contains(what) }
+
+/// All text of the frame, one line per piece, then the visible terminals.
+pub fn Desk.dump(d: Desk) -> str {
+    let out = ""
+    for l in d.frame.layers {
+        if l.pane != 0u32 || l.clip.w <= 0.0 || l.clip.h <= 0.0 { continue }
+        for i in l.m0..l.m1 {
+            let k = d.frame.marks[i]
+            let c = overlap(l.clip, k.at)
+            if c.w <= 0.0 || c.h <= 0.0 || k.ink.face == .Icon { continue }
+            out.push("${k.at.x.to_i32()},${k.at.y.to_i32()} ")
+            out.push(d.frame.buf[k.off..k.off + k.len])
+            out.push("\n")
+        }
+    }
+    for t in d.app.terms {
+        if !t.seen { continue }
+        out.push("--- terminal ${t.id}\n")
+        for i in 0u64..t.st.term.rows() { let s = t.st.term.row_text(i); if !s.trim().is_empty() { out.push(s); out.push("\n") } }
+    }
+    out
+}

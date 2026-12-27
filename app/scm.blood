@@ -1,0 +1,10 @@
+/// Source control: changed files, staging and commits.
+namespace sidebench
+@derive(Copy, Eq, Show) pub enum ScmAct { Commit, Refresh }
+pub struct Scm { staged_open: bool, changes_open: bool }
+pub fn Scm.new() -> Scm { Scm { staged_open: true, changes_open: true } }
+pub fn view_scm(m: App, mut f: Frame, r: ui.Rect) { let _ = f.text(r.x + 20.0, r.y, r.w, 35.0, "SOURCE CONTROL", ink(0xCCCCCC, 11.0)) }
+pub fn App.scm_act(mut m: App, a: ScmAct) { m.dirty = true }
+/// Ctrl+Enter or the button.
+pub fn App.commit(mut m: App) { m.dirty = true }
+pub fn App.commit_now(mut m: App, message: str) { m.dirty = true }

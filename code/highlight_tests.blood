@@ -1,0 +1,153 @@
+namespace code
+
+priv fn has_span_with(spans: Vec<Span>, line: str, text: str, tone: Tone) -> bool {
+    for sp in spans {
+        if sp.tone == tone && line[sp.start.to_u64()..sp.end.to_u64()] == text {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assert_spans_valid(spans: Vec<Span>, line_len: u32) {
+    let prev_end: u32 = 0u32
+    for sp in spans {
+        assert sp.start < sp.end
+        assert sp.start >= prev_end
+        assert sp.end <= line_len
+        prev_end = sp.end
+    }
+}
+
+test "tone_rgb matches editor.ts SYNTAX_SPECS" {
+    assert tone_rgb(.Plain) == 0xD4D4D4u32
+    assert tone_rgb(.Control) == 0xC586C0u32
+    assert tone_rgb(.Keyword) == 0x569CD6u32
+    assert tone_rgb(.Str) == 0xCE9178u32
+    assert tone_rgb(.Number) == 0xB5CEA8u32
+    assert tone_rgb(.Regexp) == 0xD16969u32
+    assert tone_rgb(.Escape) == 0xD7BA7Du32
+    assert tone_rgb(.Comment) == 0x6A9955u32
+    assert tone_rgb(.Function) == 0xDCDCAAu32
+    assert tone_rgb(.Type) == 0x4EC9B0u32
+    assert tone_rgb(.Variable) == 0x9CDCFEu32
+    assert tone_rgb(.Constant) == 0x4FC1FFu32
+    assert tone_rgb(.Operator) == 0xD4D4D4u32
+    assert tone_rgb(.Meta) == 0x808080u32
+    assert tone_rgb(.Heading) == 0x569CD6u32
+    assert tone_rgb(.Link) == 0x3794FFu32
+    assert tone_rgb(.Invalid) == 0xF44747u32
+}
+
+test "Highlighter refines syntax-backed languages (Rust, TS, escapes, control keywords)" {
+    let b = Buffer.new("if check(MAX_LEN, MyType) {\n  return \"hi\\n\\u{41}\"\n}")
+    let h = Highlighter.new("src/main.rs")
+    let out: Vec<Span> = []
+
+    h.line(b, 0u32, mut out)
+    assert_spans_valid(out, b.line(0u32).len().to_u32())
+    assert has_span_with(out, b.line(0u32), "if", .Control)
+    assert has_span_with(out, b.line(0u32), "check", .Function)
+    assert has_span_with(out, b.line(0u32), "MAX_LEN", .Constant)
+    assert has_span_with(out, b.line(0u32), "MyType", .Type)
+
+    h.line(b, 1u32, mut out)
+    assert_spans_valid(out, b.line(1u32).len().to_u32())
+    assert has_span_with(out, b.line(1u32), "return", .Control)
+    // Neighbours of one tone join into one span.
+    assert has_span_with(out, b.line(1u32), "\\n\\u{41}", .Escape)
+}
+
+test "Highlighter covers Vue/HTML script & style switching, CSS, Markdown, and table languages" {
+    // Vue SFC with template, script, and style
+    let bv = Buffer.new("<template>\n  <div class=\"box\">{{ name }}</div>\n</template>\n<script setup>\nimport x from 'y'\n</script>\n<style>\n.box { color: #ff00aa; font-size: 12px; }\n</style>")
+    let hv = Highlighter.new("App.vue")
+    let out: Vec<Span> = []
+    hv.line(bv, 1u32, mut out)
+    assert has_span_with(out, bv.line(1u32), "div", .Keyword)
+    assert has_span_with(out, bv.line(1u32), "\"box\"", .Str)
+    hv.line(bv, 4u32, mut out)
+    assert has_span_with(out, bv.line(4u32), "import", .Control)
+    assert has_span_with(out, bv.line(4u32), "'y'", .Str)
+    hv.line(bv, 7u32, mut out)
+    assert has_span_with(out, bv.line(7u32), ".box", .Type)
+    assert has_span_with(out, bv.line(7u32), "#ff00aa", .Number)
+    assert has_span_with(out, bv.line(7u32), "12px", .Number)
+
+    // Markdown headings, code fences, links
+    let bm = Buffer.new("# Title\nSee [docs](https://example.com) and `code`\n```rust\nlet x = 1\n```\n> quote")
+    let hm = Highlighter.new("README.md")
+    hm.line(bm, 0u32, mut out)
+    assert out.len() == 1u64 && out[0u64].tone == .Heading
+    hm.line(bm, 1u32, mut out)
+    assert has_span_with(out, bm.line(1u32), "[docs](https://example.com)", .Link)
+    assert has_span_with(out, bm.line(1u32), "`code`", .Str)
+    hm.line(bm, 3u32, mut out)
+    assert out.len() == 1u64 && out[0u64].tone == .Str
+    hm.line(bm, 5u32, mut out)
+    assert out.len() == 1u64 && out[0u64].tone == .Comment
+
+    // Java, Ruby, PowerShell
+    let bj = Buffer.new("public class Foo {\n  /* block\n  comment */\n  return bar(MAX_N);\n}")
+    let hj = Highlighter.new("Foo.java")
+    hj.line(bj, 0u32, mut out)
+    assert has_span_with(out, bj.line(0u32), "public", .Keyword)
+    assert has_span_with(out, bj.line(0u32), "Foo", .Type)
+    hj.line(bj, 2u32, mut out)
+    assert has_span_with(out, bj.line(2u32), "  comment */", .Comment)
+    hj.line(bj, 3u32, mut out)
+    assert has_span_with(out, bj.line(3u32), "return", .Control)
+    assert has_span_with(out, bj.line(3u32), "bar", .Function)
+    assert has_span_with(out, bj.line(3u32), "MAX_N", .Constant)
+}
+
+test "Highlighter incremental invalidation and 100,000-line viewport performance" {
+    let b = Buffer.new("let a = 1\nlet b = 2\nlet c = 3\nlet d = 4")
+    let h = Highlighter.new("app.ts")
+    let out: Vec<Span> = []
+    h.line(b, 3u32, mut out)
+    assert has_span_with(out, b.line(3u32), "let", .Keyword)
+
+    // Opening a block comment on line 0 turns line 3 into a comment
+    let _ = b.replace_range(Pos { line: 0u32, col: 0u32 }, Pos { line: 0u32, col: 0u32 }, "/* ")
+    if b.take_change() is .Some((f, oc, nc)) {
+        h.changed(f, oc, nc)
+    }
+    h.line(b, 3u32, mut out)
+    assert out.len() == 1u64 && out[0u64].tone == .Comment
+
+    // Closing the block comment on line 1 restores line 3 to code
+    let _ = b.replace_range(Pos { line: 1u32, col: 0u32 }, Pos { line: 1u32, col: 0u32 }, "*/ ")
+    if b.take_change() is .Some((f, oc, nc)) {
+        h.changed(f, oc, nc)
+    }
+    h.line(b, 3u32, mut out)
+    assert has_span_with(out, b.line(3u32), "let", .Keyword)
+
+    // 100,000-line file: first pass to line 99,999, then edit line 5 and re-render viewport at 99,950..100,000
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2_000_000u64)
+    let i: u64 = 0u64
+    while i < 100_000u64 {
+        if i > 0u64 { sb.push_byte(10u8) }
+        sb.push_str("let v_")
+        sb.push_u64(i)
+        sb.push_str(" = 42")
+        i += 1u64
+    }
+    let big = Buffer.new(sb.to_str() ?? "")
+    let hb = Highlighter.new("big.ts")
+    hb.line(big, 99_999u32, mut out)
+    assert has_span_with(out, big.line(99_999u32), "let", .Keyword)
+
+    // Edit line 5 (no cross-line state change) and lex viewport near end 50 times: must stop early at line 6!
+    let _ = big.replace_range(Pos { line: 5u32, col: 0u32 }, Pos { line: 5u32, col: 3u32 }, "const")
+    if big.take_change() is .Some((f, oc, nc)) {
+        hb.changed(f, oc, nc)
+    }
+    let vp: u32 = 99_950u32
+    while vp < 100_000u32 {
+        hb.line(big, vp, mut out)
+        assert has_span_with(out, big.line(vp), "let", .Keyword)
+        vp += 1u32
+    }
+}

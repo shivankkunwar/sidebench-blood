@@ -1,0 +1,13 @@
+/// Search in files.
+namespace sidebench
+@derive(Copy, Eq, Show) pub enum SearchAct { Group(u32), Hit(u32), Clear }
+pub struct Search { due: u64 }
+pub fn Search.new() -> Search { Search { due: 0u64 } }
+pub fn view_search(m: App, mut f: Frame, r: ui.Rect) { let _ = f.text(r.x + 20.0, r.y, r.w, 32.0, "SEARCH", ink(0xCCCCCC, 11.0)) }
+pub fn App.search_act(mut m: App, a: SearchAct) { m.dirty = true }
+pub fn App.search_changed(mut m: App) { m.dirty = true }
+pub fn App.search_tick(mut m: App) {}
+pub fn App.search_deadline(m: App) -> u64 { m.search.due }
+pub fn App.on_hits(mut m: App, seq: u32, move done: core.Done) { m.dirty = true }
+/// The active space or its folder changed: search again there.
+pub fn App.search_again(mut m: App) {}

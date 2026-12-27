@@ -1,0 +1,130 @@
+/// Reads what a shell prints and works out three things: is an agent busy, idle or waiting for
+/// you, which local ports did it mention, and has the output settled.
+namespace sidebench
+
+@derive(Copy, Eq, Show) pub enum Agent { Idle, Working, Waiting }
+
+pub struct Watch {
+    state: Agent
+    /// Last visible bytes, escape codes removed.
+    recent: std.bytes.Bytes
+    /// Where the escape code reader is: 0 text, 1 after ESC, 2 in CSI, 3 in OSC, 4 in OSC after ESC.
+    esc: u8
+    settle_at: u64
+    idle_at: u64
+    /// Ports seen since the caller last took them.
+    ports: Vec<u16>
+}
+
+const KEEP: u64 = 1200
+const SETTLE_NS: u64 = 500_000_000
+const IDLE_NS: u64 = 1_500_000_000
+
+pub fn Watch.new() -> Watch {
+    Watch { state: .Idle, recent: std.bytes.Bytes.new(), esc: 0u8, settle_at: 0u64, idle_at: 0u64, ports: Vec.new<u16>() }
+}
+
+pub fn Watch.feed(mut w: Watch, data: [u8], now: u64) {
+    let fresh = 0u64
+    let start = w.recent.len()
+    for b in data {
+        match w.esc {
+            0u8 => if b == 27u8 { w.esc = 1u8 } else if b != 7u8 { w.recent.push_byte(b); fresh += 1u64 },
+            1u8 => w.esc = if b == 91u8 { 2u8 } else if b == 93u8 { 3u8 } else { 0u8 },
+            2u8 => if b >= 0x40u8 && b <= 0x7Eu8 { w.esc = 0u8 },
+            3u8 => if b == 7u8 { w.esc = 0u8 } else if b == 27u8 { w.esc = 4u8 },
+            _ => w.esc = if b == 92u8 { 0u8 } else { 3u8 },
+        }
+    }
+    if fresh == 0u64 { return }
+    scan_ports(w.recent.view_of(), if start > 32u64 { start - 32u64 } else { 0u64 }, false, mut w.ports)
+    let n = w.recent.len()
+    if n > KEEP * 4u64 {
+        w.recent.copy_within(0u64, n - KEEP, KEEP)
+        w.recent.truncate(KEEP)
+    }
+    // Echoed keystrokes are short; real work prints more.
+    if fresh > 3u64 { w.state = .Working }
+    w.settle_at = now + SETTLE_NS
+    w.idle_at = now + IDLE_NS
+}
+
+/// The terminal bell: the agent wants attention.
+pub fn Watch.bell(mut w: Watch) { w.state = .Waiting }
+
+/// The shell ended.
+pub fn Watch.stop(mut w: Watch) {
+    w.state = .Idle
+    w.settle_at = 0u64
+    w.idle_at = 0u64
+    w.recent.clear()
+}
+
+/// Run the timers. True once each time the output has been quiet for half a second.
+pub fn Watch.tick(mut w: Watch, now: u64) -> bool {
+    let settled = w.settle_at != 0u64 && now >= w.settle_at
+    if settled {
+        w.settle_at = 0u64
+        let n = w.recent.len()
+        scan_ports(w.recent.view_of(), if n > 32u64 { n - 32u64 } else { 0u64 }, true, mut w.ports)
+    }
+    if w.idle_at != 0u64 && now >= w.idle_at {
+        w.idle_at = 0u64
+        w.state = if asks_something(w.recent.view_of()) { .Waiting } else { .Idle }
+    }
+    settled
+}
+
+/// When `tick` next has something to do; 0 = never.
+pub fn Watch.deadline(w: Watch) -> u64 {
+    if w.settle_at == 0u64 { return w.idle_at }
+    if w.idle_at == 0u64 || w.settle_at < w.idle_at { w.settle_at } else { w.idle_at }
+}
+
+fn digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+fn lower(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+
+/// Does `hay` have the lower-case text `w` at `at`, ignoring case?
+fn has_at(hay: [u8], at: u64, w: str) -> bool {
+    if at + w.len() > hay.len { return false }
+    for i in 0u64..w.len() { if lower(hay[at + i]) != w.byte(i) { return false } }
+    true
+}
+
+/// `localhost:3000`, `127.0.0.1:3000`, `0.0.0.0:3000` and `[::1]:3000`. A number that touches the
+/// end may still grow, so it only counts when `last` is set.
+fn scan_ports(t: [u8], from: u64, last: bool, mut out: Vec<u16>) {
+    let i = from
+    while i < t.len {
+        if t[i] == 58u8 && i + 2u64 < t.len && digit(t[i + 1u64]) {
+            let host = false
+            for h in ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"] {
+                if i >= h.len() && has_at(t, i - h.len(), h) { host = true }
+            }
+            if host {
+                let port = 0u32
+                let j = i + 1u64
+                while j < t.len && digit(t[j]) && j - i <= 5u64 { port = port * 10u32 + (t[j] - 48u8).to_u32(); j += 1u64 }
+                if j - i > 2u64 && (j < t.len || last) && port >= 80u32 && port <= 65535u32 {
+                    let p = port.to_u16()
+                    if !out.contains(p) { out.push(p) }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Is the last line a question an agent asks?
+fn asks_something(t: [u8]) -> bool {
+    let end = t.len
+    while end > 0u64 && t[end - 1u64] <= 32u8 { end -= 1u64 }
+    let start = end
+    while start > 0u64 && t[start - 1u64] != 10u8 { start -= 1u64 }
+    for i in start..end {
+        for w in ["(y/n)", "press enter", "allow once", "approve", "continue?"] {
+            if i + w.len() <= end && has_at(t, i, w) { return true }
+        }
+    }
+    false
+}

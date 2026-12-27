@@ -1,0 +1,84 @@
+/// Colours and sizes. Values come from the original `tokens.css`, with OKLCH worked out to sRGB.
+namespace sidebench
+
+/// The GPU blends in linear light; the original's alphas were chosen for blending in sRGB. On our
+/// near-black background this gives the same result.
+pub fn rgb(hex: u32, a: f32 = 1.0) -> ui.Color {
+    if a >= 1.0 { return ui.Color.from_rgb(hex, 1.0) }
+    let b = if hex == 0u32 { 1.0 - std.f32.pow(1.0 - a, 2.2) } else { std.f32.pow((0.02 + 0.98 * a + 0.055) / 1.055, 2.4) - 0.0015 }
+    ui.Color.from_rgb(hex, b)
+}
+/// White at `a`: every border and soft fill in the original is one of these.
+pub fn veil(a: f32) -> ui.Color { rgb(0xFFFFFF, a) }
+
+pub const CANVAS: u32 = 0x020202
+pub const RAIL: u32 = 0x050505
+pub const ACTIVITY: u32 = 0x030303
+pub const RAISED: u32 = 0x0C0C0C
+pub const HOVER: u32 = 0x151515
+pub const SELECTED: u32 = 0x1B1B1B
+pub const INK: u32 = 0xEEEEEE
+pub const INK_2: u32 = 0xA4A4A4
+pub const MUTED: u32 = 0x636363
+pub const WORKING: u32 = 0x54C57A
+pub const WAITING: u32 = 0xF2B036
+pub const PORT: u32 = 0x51BFEE
+pub const DANGER: u32 = 0xEF6567
+pub const ACCENT: u32 = 0x007ACC
+pub const ACCENT_HOVER: u32 = 0x1F8AD2
+pub const FOCUS: u32 = 0x3794FF
+pub const MATCH: u32 = 0xEA5C00
+
+pub const LINE: f32 = 0.08
+pub const LINE_STRONG: f32 = 0.16
+
+pub const TOP_H: f32 = 36.0
+pub const STATUS_H: f32 = 22.0
+pub const RAIL_COMPACT: f32 = 54.0
+pub const RAIL_W: f32 = 216.0
+pub const RAIL_MIN: f32 = 140.0
+pub const RAIL_MAX: f32 = 340.0
+pub const PANE_BAR_H: f32 = 26.0
+
+/// Codicon glyphs in the bundled icon font (tools/icons.py makes it).
+pub const IC_WARNING: u32 = 0xEA6C
+pub const IC_ADD: u32 = 0xEA60
+pub const IC_ARROW_DOWN: u32 = 0xEA9A
+pub const IC_ARROW_UP: u32 = 0xEAA1
+pub const IC_CHECK: u32 = 0xEAB2
+pub const IC_DOWN: u32 = 0xEAB4
+pub const IC_LEFT: u32 = 0xEAB5
+pub const IC_RIGHT: u32 = 0xEAB6
+pub const IC_CLOSE: u32 = 0xEA76
+pub const IC_CLOUD: u32 = 0xEBAA
+pub const IC_CLOUD_UPLOAD: u32 = 0xEAC3
+pub const IC_COLLAPSE_ALL: u32 = 0xEAC5
+pub const IC_DIFF_SPLIT: u32 = 0xEAE1
+pub const IC_DIFF_SINGLE: u32 = 0xEC22
+pub const IC_DISCARD: u32 = 0xEAE2
+pub const IC_FILE: u32 = 0xEA7B
+pub const IC_FILES: u32 = 0xEAF0
+pub const IC_FOLD: u32 = 0xEAF5
+pub const IC_UNFOLD: u32 = 0xEB73
+pub const IC_FOLDER: u32 = 0xEA83
+pub const IC_BRANCH: u32 = 0xEA68
+pub const IC_GO_TO_FILE: u32 = 0xEA94
+pub const IC_LOCK: u32 = 0xEA75
+pub const IC_MAP: u32 = 0xEC05
+pub const IC_NEW_FILE: u32 = 0xEA7F
+pub const IC_NEW_FOLDER: u32 = 0xEA80
+pub const IC_REFRESH: u32 = 0xEB37
+pub const IC_REMOVE: u32 = 0xEB3B
+pub const IC_FETCH: u32 = 0xEC1D
+pub const IC_PULL: u32 = 0xEB40
+pub const IC_PUSH: u32 = 0xEB41
+pub const IC_SAVE: u32 = 0xEB4B
+pub const IC_SEARCH: u32 = 0xEA6D
+pub const IC_SYNC: u32 = 0xEA77
+pub const IC_TAG: u32 = 0xEA66
+pub const IC_TARGET: u32 = 0xEBF8
+pub const IC_TERMINAL: u32 = 0xEA85
+pub const IC_WHOLE_WORD: u32 = 0xEB7E
+pub const IC_CASE: u32 = 0xEAB1
+pub const IC_REPLACE: u32 = 0xEB3D
+pub const IC_REPLACE_ALL: u32 = 0xEB3C

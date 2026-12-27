@@ -1,0 +1,258 @@
+/// Things that lie on top of the window: menus, questions and one-line prompts.
+namespace sidebench
+
+pub struct MenuItem { label: str, cmd: MenuCmd, off: bool }
+
+/// What a menu entry does. `None` draws a separator.
+@derive(Eq, Show) pub enum MenuCmd {
+    None,
+    /// Commit menu of the graph; `row` is the commit's index in the repo's log.
+    CommitOpen { hash: str },
+    CommitCheckout { hash: str },
+    CommitBranch { hash: str },
+    CommitTag { hash: str },
+    CommitCherry { hash: str },
+    CommitCopyId { hash: str },
+    CommitCopyMessage { hash: str },
+    FileOpen { hash: str, path: str },
+    OpenFile { path: str },
+    CopyPath { path: str },
+    CopyRelative { path: str },
+}
+
+/// What to do when the user says yes.
+@derive(Eq, Show) pub enum Then {
+    CloseTab { tab: u32 },
+    CommitAll { message: str },
+    Discard { files: Vec<(str, bool)>, note: str },
+    Checkout { hash: str },
+    CherryPick { hash: str },
+}
+
+/// What a one-line prompt is for.
+@derive(Eq, Show) pub enum Wanted { Branch { hash: str }, Tag { hash: str } }
+
+pub enum Top {
+    None,
+    Menu { x: f32, y: f32, items: Vec<MenuItem>, at: i32 },
+    Ask { title: str, text: str, yes: str, no: str, then: Then },
+    Prompt { text: str, wanted: Wanted },
+    Quick,
+}
+
+/// Is something on top that takes all input?
+pub fn App.covered(m: App) -> bool { !(m.top is .None) }
+
+pub fn App.ask(mut m: App, title: str, text: str, yes: str, move then: Then) {
+    m.top = .Ask { title: title.clone(), text: text.clone(), yes: yes.clone(), no: "Cancel", then: move then }
+    m.dirty = true
+}
+
+pub fn App.prompt(mut m: App, hint: str, text: str, move wanted: Wanted) {
+    let f = Field.new(hint)
+    m.fields[FieldId.Prompt.ix()] = move f
+    m.top = .Prompt { text: text.clone(), wanted: move wanted }
+    m.focus_on(.Field(.Prompt))
+    m.dirty = true
+}
+
+pub fn App.menu(mut m: App, x: f32, y: f32, move items: Vec<MenuItem>) {
+    m.top = .Menu { x, y, items: move items, at: -1i32 }
+    m.dirty = true
+}
+
+pub fn App.close_top(mut m: App) {
+    if !m.covered() { return }
+    let had_field = m.top is .Prompt { .. } || m.top is .Quick
+    m.top = .None
+    m.dirty = true
+    if had_field { m.focus_home() }
+}
+
+pub const MENU_ROW: f32 = 24.0
+const MENU_SEP: f32 = 9.0
+const MENU_INK: u32 = 0xCCCCCC
+
+/// Where the menu goes: at the pointer, flipped when it would leave the window.
+pub fn menu_rect(g: Gauge, x: f32, y: f32, items: Vec<MenuItem>, w: f32, h: f32) -> ui.Rect {
+    let mw: f32 = 220.0
+    let mh: f32 = 10.0
+    for it in items {
+        mw = std.f32.max(mw, g.width(it.label, 13.0, .Ui) + 60.0)
+        mh += if it.cmd is .None { MENU_SEP } else { MENU_ROW }
+    }
+    let left = if x + mw > w - 4.0 { std.f32.max(4.0, x - mw) } else { x }
+    let top = if y + mh > h - 4.0 { std.f32.max(4.0, y - mh) } else { y }
+    ui.Rect.new(left, top, mw, mh)
+}
+
+fn shadow(mut f: Frame, r: ui.Rect, radius: f32) {
+    for i in 1u64..5u64 {
+        let d = i.to_f32() * 2.0
+        f.round(ui.Rect.new(r.x - d, r.y - d + 3.0, r.w + 2.0 * d, r.h + 2.0 * d), radius + d, rgb(0x000000, 0.13))
+    }
+}
+
+pub fn view_top(m: App, mut f: Frame) {
+    match m.top {
+        .None => {}
+        .Quick => view_quick(m, mut f),
+        .Menu { x, y, items, at } => {
+            let _ = f.spot(ui.Rect.new(0.0, 0.0, m.w, m.h), .CloseTop, "")
+            let r = menu_rect(f.g, x, y, items, m.w, m.h)
+            f.lift()
+            shadow(mut f, r, 6.0)
+            f.boxed(r, 6.0, rgb(0x1F1F1F), rgb(0x454545))
+            let _ = f.spot(r, .Block, "")
+            let ty = r.y + 5.0
+            for i in 0u64..items.len() {
+                if items[i].cmd is .None {
+                    f.fill(r.x + 5.0, ty + 4.0, r.w - 10.0, 1.0, rgb(0x454545))
+                    ty += MENU_SEP
+                    continue
+                }
+                let row = ui.Rect.new(r.x + 5.0, ty, r.w - 10.0, MENU_ROW)
+                let on = i.to_i32() == at && !items[i].off
+                if on { f.round(row, 4.0, rgb(0x0078D4)) }
+                if !items[i].off { let _ = f.spot(row, .Menu(i.to_u32()), items[i].label) }
+                let color = if on { rgb(0xFFFFFF) } else if items[i].off { rgb(MENU_INK, 0.45) } else { rgb(MENU_INK) }
+                let _ = f.text(row.x + 20.0, ty, row.w - 24.0, MENU_ROW, items[i].label, Ink { color, size: 13.0 })
+                ty += MENU_ROW
+            }
+        }
+        .Ask { title, text, yes, no, .. } => {
+            let _ = f.spot(ui.Rect.new(0.0, 0.0, m.w, m.h), .Block, "")
+            f.fill(0.0, 0.0, m.w, m.h, rgb(0x000000, 0.55))
+            let w = std.f32.min(460.0, m.w - 32.0)
+            let body = Ink { color: rgb(MENU_INK), size: 13.0 }
+            let lines = Vec.new<(str, Seg)>()
+            for part in text.split("\n") {
+                let segs = Vec.new<Seg>()
+                wrap_line(f.g, part, 0u32, w - 40.0, body, mut segs)
+                for s in segs { lines.push((part.clone(), s)) }
+            }
+            let h = 108.0 + lines.len().to_f32() * 19.0
+            let r = ui.Rect.new(snap((m.w - w) / 2.0), snap(std.f32.max(16.0, (m.h - h) / 2.5)), w, h)
+            f.lift()
+            shadow(mut f, r, 8.0)
+            f.boxed(r, 8.0, rgb(0x1F1F1F), rgb(0x454545))
+            f.icon(r.x + 18.0, r.y + 15.0, 18.0, 20.0, IC_WARNING, 16.0, rgb(0xCCA700))
+            let _ = f.text(r.x + 44.0, r.y + 14.0, w - 60.0, 22.0, title, Ink { color: rgb(0xFFFFFF), size: 13.5, face: .Semi })
+            for i in 0u64..lines.len() {
+                let s = lines[i].1
+                let _ = f.text(r.x + 20.0, r.y + 46.0 + i.to_f32() * 19.0, w - 36.0, 19.0, lines[i].0[s.a..s.b], body)
+            }
+            let by = r.y + h - 44.0
+            let yw = f.width(yes, body) + 28.0
+            let nw = f.width(no, body) + 28.0
+            let yr = ui.Rect.new(r.x + w - 16.0 - nw - 8.0 - yw, by, yw, 28.0)
+            let nr = ui.Rect.new(r.x + w - 16.0 - nw, by, nw, 28.0)
+            let hy = f.spot(yr, .Answer(true), yes)
+            f.round(yr, 4.0, rgb(if hy { 0x026EC1 } else { 0x0078D4 }))
+            let _ = f.text(yr.x, yr.y, yr.w, yr.h, yes, Ink { color: rgb(0xFFFFFF), size: 13.0, align: .Center })
+            let hn = f.spot(nr, .Answer(false), no)
+            f.boxed(nr, 4.0, rgb(if hn { 0x3C3C3C } else { 0x313131 }), rgb(0x454545))
+            let _ = f.text(nr.x, nr.y, nr.w, nr.h, no, body.centered())
+        }
+        .Prompt { text, .. } => {
+            let _ = f.spot(ui.Rect.new(0.0, 0.0, m.w, m.h), .CloseTop, "")
+            let w = std.f32.min(600.0, m.w - 32.0)
+            let r = ui.Rect.new(snap((m.w - w) / 2.0), 44.0, w, 66.0)
+            f.lift()
+            shadow(mut f, r, 6.0)
+            f.boxed(r, 6.0, rgb(0x1F1F1F), rgb(0x454545))
+            let _ = f.spot(r, .Block, "")
+            let look = FieldLook { ink: ink(MENU_INK, 13.0), bg: 0x313131, edge: 0x0078D4 }
+            f.field(ui.Rect.new(r.x + 7.0, r.y + 7.0, w - 14.0, 26.0), m.fields[FieldId.Prompt.ix()], .Prompt, m.field_on(.Prompt), m.blink, look)
+            let _ = f.text(r.x + 11.0, r.y + 39.0, w - 22.0, 20.0, "${text} (Press 'Enter' to confirm or 'Escape' to cancel)", ink(MENU_INK, 12.0))
+        }
+    }
+}
+
+/// Keys while a menu or question is open. Prompts and quick open type into their field instead.
+pub fn App.key_top(mut m: App, code: i32) -> bool {
+    match m.top {
+        .Menu { items, at, .. } => {
+            if code == KEY_ESC { m.close_top(); return true }
+            if code == KEY_ENTER { if at >= 0i32 { m.pick_menu(at.to_u32()) }; return true }
+            if code == KEY_DOWN || code == KEY_UP {
+                let n = items.len().to_i32()
+                let next = at
+                for _ in 0i32..n {
+                    next = if code == KEY_DOWN { (next + 1i32) % n } else if next <= 0i32 { n - 1i32 } else { next - 1i32 }
+                    let k = next.to_u64()
+                    if !(items[k].cmd is .None) && !items[k].off { break }
+                }
+                m.set_menu_row(next)
+            }
+            true
+        }
+        .Ask { .. } => {
+            if code == KEY_ESC { m.answer(false) } else if code == KEY_ENTER { m.answer(true) }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn App.set_menu_row(mut m: App, row: i32) {
+    let t = std.mem.replace(mut m.top, .None)
+    m.top = match move t { .Menu { x, y, items, at: _ } => .Menu { x, y, items: move items, at: row }, other => move other }
+    m.dirty = true
+}
+
+pub fn App.pick_menu(mut m: App, row: u32) {
+    let t = std.mem.replace(mut m.top, .None)
+    m.dirty = true
+    if move t is .Menu { items, .. } {
+        if row.to_u64() < items.len() && !items[row.to_u64()].off { m.run_menu(items[row.to_u64()].cmd) }
+    }
+}
+
+pub fn App.answer(mut m: App, yes: bool) {
+    let t = std.mem.replace(mut m.top, .None)
+    m.dirty = true
+    if move t is .Ask { then, .. } {
+        if !yes { return }
+        match move then {
+            .CloseTab { tab } => m.drop_tab(tab),
+            .CommitAll { message } => m.commit_now(message),
+            .Discard { files, note } => m.git(.Discard { files: move files }, note),
+            .Checkout { hash } => m.git(.CommitAct { hash: hash.clone(), action: .CheckoutDetached, name: "" }, "Checked out ${short(hash)} (detached)"),
+            .CherryPick { hash } => m.git(.CommitAct { hash: hash.clone(), action: .CherryPick, name: "" }, "Cherry-picked ${short(hash)}"),
+        }
+    }
+}
+
+/// Enter in the one-line prompt.
+pub fn App.submit_prompt(mut m: App) {
+    let name = m.fields[FieldId.Prompt.ix()].text().trim().clone()
+    if name.is_empty() { return }
+    let t = std.mem.replace(mut m.top, .None)
+    m.focus_home()
+    m.dirty = true
+    if move t is .Prompt { wanted, .. } {
+        match move wanted {
+            .Branch { hash } => m.git(.CommitAct { hash: move hash, action: .CreateBranch, name: name.clone() }, "Created and switched to ${name}"),
+            .Tag { hash } => m.git(.CommitAct { hash: hash.clone(), action: .CreateTag, name: name.clone() }, "Tagged ${short(hash)} as ${name}"),
+        }
+    }
+}
+
+pub fn short(hash: str) -> str { hash[0u64..std.num.min(7u64, hash.len())].clone() }
+
+pub const KEY_TAB: i32 = 9
+pub const KEY_ENTER: i32 = 13
+pub const KEY_ESC: i32 = 27
+pub const KEY_SPACE: i32 = 32
+pub const KEY_BACK: i32 = 127
+pub const KEY_UP: i32 = 63232
+pub const KEY_DOWN: i32 = 63233
+pub const KEY_LEFT: i32 = 63234
+pub const KEY_RIGHT: i32 = 63235
+pub const KEY_F1: i32 = 63236
+pub const KEY_DELETE: i32 = 63272
+pub const KEY_HOME: i32 = 63273
+pub const KEY_END: i32 = 63275
+pub const KEY_PGUP: i32 = 63276
+pub const KEY_PGDN: i32 = 63277

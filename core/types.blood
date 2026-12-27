@@ -1,0 +1,126 @@
+namespace core
+
+/// Error returned by every fallible call in `core`.
+@derive(Eq, Show)
+pub struct Fail {
+    pub message: str,
+}
+
+priv fn fail_msg(msg: str) -> Fail {
+    Fail { message: msg.clone() }
+}
+
+priv fn io_text(e: std.sys.IoError) -> str {
+    let kind_name: str = match e.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid input",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected eof",
+        .WouldBlock => "would block",
+        .NotPermitted => "operation not permitted",
+        .Other { code } => "os error ${code}",
+    }
+    if e.path.is_empty() {
+        kind_name
+    } else {
+        "${kind_name} (${e.path})"
+    }
+}
+
+priv fn has_utf8_bom(bytes: [u8]) -> bool {
+    bytes.len >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8
+}
+
+priv fn bytes_have_crlf(bytes: [u8]) -> bool {
+    if bytes.len < 2u64 {
+        return false
+    }
+    let limit = bytes.len - 1u64
+    for i in 0u64..limit {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn all_ascii_hex(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 {
+        return false
+    }
+    for i in 0u64..bs.len {
+        if !is_ascii_hex_byte(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    for i in 0u64..ab.len {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0u64..bs.len {
+        out.push_byte(ascii_lower_byte(bs[i]))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn trim_end_str(s: str) -> str {
+    let bs: [u8] = s
+    let end = bs.len
+    while end > 0u64 {
+        let b = bs[end - 1u64]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if prefix.is_empty() {
+        return .Some(s.clone())
+    }
+    if s.starts_with(prefix) {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn normalize_slashes(p: str) -> str {
+    p.replace("\\", "/")
+}

@@ -1,0 +1,12 @@
+/// Sidebench core: git, documents, files, layout and saved settings. No UI.
+Package {
+    name: "core"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Process]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: []
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["core/*_tests.blood"] }
+        Batch { name: "core", include: ["core/*.blood"], exclude: ["core/*_tests.blood"] }
+    ]
+}

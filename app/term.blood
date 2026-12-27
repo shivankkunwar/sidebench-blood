@@ -1,0 +1,68 @@
+/// One terminal: the screen model, its shell and what the agent in it is doing.
+namespace sidebench
+
+pub struct Term {
+    /// Pane id, or `QUICK + space id` for a space's quick shell.
+    id: u32
+    /// Changes on every restart, so late output of the old shell is dropped. 0 = no shell yet.
+    run: u64
+    st: ui.terminal.PaneState
+    cwd: str
+    exited: bool
+    watch: Watch
+    keys: ui.terminal.InputTracker
+    /// Where the terminal grid is on screen, and whether it is on screen at all.
+    r: ui.Rect
+    seen: bool
+    /// The size the shell knows, and when to tell it about a new one.
+    told: vt.GridSize
+    tell_at: u64
+    got_byte: bool
+}
+
+/// Quick shells are numbered from here, as in the original.
+pub const QUICK: u32 = 1_000_000
+
+const TERM_SIZE: f32 = 12.5
+const TERM_LINE: f32 = 1.32
+const PAD_X: f32 = 6.0
+const PAD_Y: f32 = 4.0
+
+/// Fonts of the terminal and code views, measured once.
+@derive(Copy) pub struct TermFont {
+    m: ui.terminal.CellMetrics
+    face: u8
+    bold: u8
+    italic: u8
+    bold_italic: u8
+}
+
+fn srgb(hex: u32) -> ui.terminal.Srgb { ui.terminal.Srgb { r: ((hex >> 16u32) & 255u32).to_u8(), g: ((hex >> 8u32) & 255u32).to_u8(), b: (hex & 255u32).to_u8() } }
+
+pub fn term_theme() -> ui.terminal.Theme {
+    ui.terminal.Theme {
+        fg: srgb(0xECECEC), bg: srgb(0x121212), cursor: srgb(0xF2F2F2), cursor_text: srgb(0x121212),
+        selection_bg: srgb(0xFFFFFF), selection_alpha: 0.18,
+        match_bg: srgb(0x6B4A00), active_match_bg: srgb(0xEA5C00), link_color: srgb(0x3794FF),
+        ansi: [
+            srgb(0x1A1A1A), srgb(0xE06C75), srgb(0x7EC699), srgb(0xE5C07B), srgb(0x7AA2F7), srgb(0xC678DD), srgb(0x66D9EF), srgb(0xD8D8D8),
+            srgb(0x666666), srgb(0xF07178), srgb(0x98D9B0), srgb(0xF0CF85), srgb(0x8DB2FF), srgb(0xD670D6), srgb(0x7EE3F7), srgb(0xFFFFFF),
+        ],
+    }
+}
+
+pub fn Term.new(id: u32, cwd: str, font: TermFont) -> Term {
+    let size = vt.GridSize.new(24u64, 80u64)
+    let st = ui.terminal.PaneState.with_scrollback(24u64, 80u64, .Dark, 5000u64, ui.terminal.HostPlatform.current())
+    st.set_custom_theme(term_theme(), .Dark)
+    st.set_metrics(font.m, TERM_SIZE)
+    st.mono_face = font.face
+    st.bold_face = font.bold
+    st.italic_face = font.italic
+    st.bold_italic_face = font.bold_italic
+    st.cursor_blink_enabled = true
+    Term {
+        id, run: 0u64, st: move st, cwd: cwd.clone(), exited: false, watch: Watch.new(), keys: ui.terminal.InputTracker.new(),
+        r: ui.Rect.new(0.0, 0.0, 0.0, 0.0), seen: false, told: size, tell_at: 0u64, got_byte: false,
+    }
+}

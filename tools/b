@@ -1,0 +1,6 @@
+#!/bin/bash
+# tools/b <blood args>: runs blood with the right environment, one compile at a time, under a memory cap.
+cd "$(dirname "$0")/.." && . tools/env.sh
+free=$(df --output=avail -m "$HOME" | tail -1); [ "$free" -lt 120 ] && { echo "stop: only ${free} MB disk free"; exit 9; }
+run=(nice -n 5); command -v systemd-run >/dev/null && systemctl --user is-active -q default.target && run=(systemd-run --user --scope -q -p MemoryMax=2500M -p MemorySwapMax=512M -- nice -n 5)
+exec flock "$HOME/.cache/blood-sb/.build-lock" "${run[@]}" blood "$@"

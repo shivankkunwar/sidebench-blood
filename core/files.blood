@@ -1,0 +1,709 @@
+namespace core
+
+priv const MAX_FILES: u64 = 50_000u64
+priv const MAX_SEARCH_FILE_BYTES: u64 = 1_500_000u64
+priv const MAX_DISCOVER_DEPTH: u64 = 4u64
+priv const MAX_DISCOVER_REPOS: u64 = 400u64
+priv const MAX_DISCOVER_DIRS: u64 = 20_000u64
+
+@derive(Eq, Show)
+pub struct SearchHit {
+    pub path: str,
+    pub line: u32,
+    pub col: u32,
+    pub preview: str,
+}
+
+priv struct IgnoreRule {
+    pattern: str,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+}
+
+priv struct IgnoreLevel {
+    base_rel: str, // "" for root or ancestor, "a/b" for nested dir
+    rules: Vec<IgnoreRule>,
+}
+
+priv fn parse_gitignore_bytes(bytes: [u8]) -> Vec<IgnoreRule> {
+    let body: [u8] = if has_utf8_bom(bytes) { bytes[3u64..bytes.len] } else { bytes }
+    let text = std.text.from_utf8_lossy(body)
+    let rules: Vec<IgnoreRule> = []
+    for raw_line in text.lines() {
+        let line = raw_line.clone()
+        if line.ends_with("\r") {
+            line = line[0u64..(line.len() - 1u64)].clone()
+        }
+        // Trim unescaped trailing spaces.
+        let lb: [u8] = line
+        let end = lb.len
+        while end > 0u64 && lb[end - 1u64] == 32u8 {
+            if end >= 2u64 && lb[end - 2u64] == 92u8 {
+                break
+            }
+            end = end - 1u64
+        }
+        if end == 0u64 {
+            continue
+        }
+        let s = line[0u64..end].clone()
+        if s.starts_with("#") {
+            continue
+        }
+        let negated = false
+        if s.starts_with("!") {
+            negated = true
+            s = s[1u64..s.len()].clone()
+        }
+        if s.is_empty() {
+            continue
+        }
+        let dir_only = false
+        if s.ends_with("/") && !s.ends_with("\\/") {
+            dir_only = true
+            s = s[0u64..(s.len() - 1u64)].clone()
+        }
+        if s.is_empty() {
+            continue
+        }
+        let anchored = s.contains("/")
+        if s.starts_with("/") {
+            s = s[1u64..s.len()].clone()
+        }
+        if s.is_empty() {
+            continue
+        }
+        rules.push(IgnoreRule {
+            pattern: s,
+            negated,
+            dir_only,
+            anchored,
+        })
+    }
+    rules
+}
+
+// Match a character class `[...]` starting right after `[` at `pi`.
+// Returns `(matched, next_pattern_index)` or `(false, pi)` if malformed.
+priv fn match_char_class(pat: [u8], pi: u64, ch: u8) -> (bool, u64) {
+    let n = pat.len
+    let j = pi
+    if j >= n {
+        return (false, pi)
+    }
+    let invert = false
+    if pat[j] == 33u8 || pat[j] == 94u8 { // '!' or '^'
+        invert = true
+        j = j + 1u64
+    }
+    let first = true
+    let matched = false
+    while j < n {
+        let c = pat[j]
+        if c == 93u8 && !first { // ']'
+            let ok = if invert { !matched } else { matched }
+            return (ok, j + 1u64)
+        }
+        first = false
+        if c == 92u8 && j + 1u64 < n {
+            j = j + 1u64
+            c = pat[j]
+        }
+        if j + 2u64 < n && pat[j + 1u64] == 45u8 && pat[j + 2u64] != 93u8 { // '-'
+            let hi = pat[j + 2u64]
+            if ch >= c && ch <= hi {
+                matched = true
+            }
+            j = j + 3u64
+        } else {
+            if ch == c {
+                matched = true
+            }
+            j = j + 1u64
+        }
+    }
+    (false, pi)
+}
+
+// Match a single-segment glob (no `**`), where `*` and `?` never cross `/`.
+priv fn glob_match_segment(pat: [u8], text: [u8]) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: u64 = 0u64
+    let star_t: u64 = 0u64
+    let has_star = false
+
+    while ti < text.len {
+        if pi < pat.len && pat[pi] == 42u8 { // '*'
+            has_star = true
+            star_p = pi + 1u64
+            star_t = ti
+            pi = pi + 1u64
+        } else if pi < pat.len && pat[pi] == 63u8 && text[ti] != 47u8 { // '?'
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < pat.len && pat[pi] == 91u8 && text[ti] != 47u8 { // '['
+            let (ok, next_p) = match_char_class(pat, pi + 1u64, text[ti])
+            if ok {
+                pi = next_p
+                ti = ti + 1u64
+            } else if has_star && text[star_t] != 47u8 {
+                star_t = star_t + 1u64
+                ti = star_t
+                pi = star_p
+            } else {
+                return false
+            }
+        } else if pi < pat.len && pat[pi] == 92u8 && pi + 1u64 < pat.len { // '\x'
+            if text[ti] == pat[pi + 1u64] {
+                pi = pi + 2u64
+                ti = ti + 1u64
+            } else if has_star && text[star_t] != 47u8 {
+                star_t = star_t + 1u64
+                ti = star_t
+                pi = star_p
+            } else {
+                return false
+            }
+        } else if pi < pat.len && pat[pi] == text[ti] {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if has_star && text[star_t] != 47u8 {
+            star_t = star_t + 1u64
+            ti = star_t
+            pi = star_p
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len && pat[pi] == 42u8 {
+        pi = pi + 1u64
+    }
+    pi == pat.len
+}
+
+// Match a full gitignore path pattern supporting `**` segment wildcards.
+priv fn glob_match_path(pattern: str, path: str) -> bool {
+    if !pattern.contains("**") {
+        let pb: [u8] = pattern
+        let tb: [u8] = path
+        return glob_match_segment(pb, tb)
+    }
+    let p_segs = pattern.split("/")
+    let t_segs = path.split("/")
+    let pn = p_segs.len()
+    let tn = t_segs.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let dstar_p: u64 = 0u64
+    let dstar_t: u64 = 0u64
+    let has_dstar = false
+
+    while ti < tn {
+        if pi < pn && p_segs[pi] == "**" {
+            has_dstar = true
+            dstar_p = pi + 1u64
+            dstar_t = ti
+            pi = pi + 1u64
+        } else if pi < pn && glob_match_segment(p_segs[pi], t_segs[ti]) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if has_dstar {
+            dstar_t = dstar_t + 1u64
+            ti = dstar_t
+            pi = dstar_p
+        } else {
+            return false
+        }
+    }
+    while pi < pn && p_segs[pi] == "**" {
+        pi = pi + 1u64
+    }
+    pi == pn
+}
+
+priv fn rule_matches(rule: IgnoreRule, rel_to_level: str, name: str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false
+    }
+    if rule.anchored {
+        glob_match_path(rule.pattern, rel_to_level)
+    } else {
+        glob_match_path(rule.pattern, name) || glob_match_path(rule.pattern, rel_to_level)
+    }
+}
+
+priv fn is_ignored(levels: Vec<IgnoreLevel>, rel: str, name: str, is_dir: bool) -> bool {
+    let li = levels.len()
+    while li > 0u64 {
+        li = li - 1u64
+        let lvl = levels[li]
+        let sub_opt: Option<str> = if lvl.base_rel.is_empty() {
+            .Some(rel.clone())
+        } else if rel.starts_with(lvl.base_rel)
+            && rel.len() > lvl.base_rel.len()
+            && rel.byte(lvl.base_rel.len()) == 47u8
+        {
+            .Some(rel[(lvl.base_rel.len() + 1u64)..rel.len()].clone())
+        } else {
+            .None
+        }
+        if sub_opt is .Some(sub_rel) {
+            let ri = lvl.rules.len()
+            while ri > 0u64 {
+                ri = ri - 1u64
+                let r = lvl.rules[ri]
+                if rule_matches(r, sub_rel, name, is_dir) {
+                    return !r.negated
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn read_ignore_file(path: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        parse_gitignore_bytes(bytes.view_of())
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+}
+
+// Resolve `.git` (directory or `gitdir: ...` file) walking upward from `root`.
+priv fn find_git_root_and_dir(root: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let cur = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => root.clone() }
+    while !cur.is_empty() {
+        let dot_git = std.path.join_in(flavor, cur, ".git")
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(dot_git)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if st_opt is .Some(st) {
+            if st.kind == .Dir {
+                return .Some((cur, dot_git))
+            }
+            if st.kind == .File {
+                let raw = try { std.sys.Fs.read_text(dot_git)? } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => "",
+                }
+                let trimmed = raw.trim()
+                if trimmed.starts_with("gitdir:") {
+                    let target = trimmed[7u64..trimmed.len()].trim()
+                    let git_dir = if std.path.is_abs_in(flavor, target) {
+                        target
+                    } else {
+                        std.path.normalize_in(flavor, std.path.join_in(flavor, cur, target))
+                    }
+                    return .Some((cur, git_dir))
+                }
+            }
+        }
+        let parent_opt: Option<str> = try {
+            .Some(std.path.parent_in(flavor, cur)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(parent) = parent_opt else { break }
+        if parent == cur {
+            break
+        }
+        cur = parent
+    }
+    .None
+}
+
+priv fn load_initial_ignores(root: str) -> (bool, Vec<IgnoreLevel>) needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let found = find_git_root_and_dir(root)
+    let .Some((repo_root, git_dir)) = found else {
+        return (false, [])
+    }
+    let levels: Vec<IgnoreLevel> = []
+
+    // 1. `.git/info/exclude` (lowest precedence)
+    let exclude_path = std.path.join_in(flavor, std.path.join_in(flavor, git_dir, "info"), "exclude")
+    let excl_rules = read_ignore_file(exclude_path)
+    if excl_rules.len() > 0u64 {
+        levels.push(IgnoreLevel { base_rel: "", rules: excl_rules })
+    }
+
+    // 2. Ancestor `.gitignore` files from repo root down to parent of `root`
+    let root_canon = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => root.clone() }
+    let ancestors: Vec<str> = []
+    let cur = root_canon.clone()
+    while true {
+        if cur == repo_root {
+            break
+        }
+        let p_opt: Option<str> = try {
+            .Some(std.path.parent_in(flavor, cur)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(p) = p_opt else { break }
+        if p == cur {
+            break
+        }
+        ancestors.push(p.clone())
+        cur = p
+    }
+    let ai = ancestors.len()
+    while ai > 0u64 {
+        ai = ai - 1u64
+        let anc = ancestors[ai]
+        let rules = read_ignore_file(std.path.join_in(flavor, anc, ".gitignore"))
+        if rules.len() > 0u64 {
+            // Adjust anchored rules from ancestor relative to `root_canon`.
+            let rel_root = normalize_slashes(std.path.relative_in(flavor, anc, root_canon))
+            let adapted: Vec<IgnoreRule> = []
+            for r in move rules {
+                if !r.anchored {
+                    adapted.push(move r)
+                } else if !rel_root.is_empty() && r.pattern.starts_with("${rel_root}/") {
+                    adapted.push(IgnoreRule {
+                        pattern: r.pattern[(rel_root.len() + 1u64)..r.pattern.len()].clone(),
+                        negated: r.negated,
+                        dir_only: r.dir_only,
+                        anchored: true,
+                    })
+                } else if r.pattern.starts_with("**/") {
+                    adapted.push(move r)
+                }
+            }
+            if adapted.len() > 0u64 {
+                levels.push(IgnoreLevel { base_rel: "", rules: adapted })
+            }
+        }
+    }
+
+    (true, levels)
+}
+
+priv struct WalkFrame {
+    abs_dir: str,
+    rel_dir: str,
+    entries: Vec<std.sys.DirEntry>,
+    next_ix: u64,
+    pushed_ignore: bool,
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn walk_files(root: str, cap: u64) -> Vec<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let (use_git_ignore, levels) = load_initial_ignores(root)
+    let files: Vec<str> = []
+
+    let root_entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => [] }
+    let root_pushed = false
+    if use_git_ignore {
+        let rules = read_ignore_file(std.path.join_in(flavor, root, ".gitignore"))
+        if rules.len() > 0u64 {
+            levels.push(IgnoreLevel { base_rel: "", rules })
+            root_pushed = true
+        }
+    }
+
+    let stack: Vec<WalkFrame> = [
+        WalkFrame {
+            abs_dir: root.clone(),
+            rel_dir: "",
+            entries: root_entries,
+            next_ix: 0u64,
+            pushed_ignore: root_pushed,
+        },
+    ]
+
+    while stack.len() > 0u64 && files.len() < cap {
+        let top = stack.len() - 1u64
+        if stack[top].next_ix >= stack[top].entries.len() {
+            let popped = try { stack.pop()? } catch { std.NotFound { .. } => break }
+            if popped.pushed_ignore && levels.len() > 0u64 {
+                let _ = try { levels.pop()? } catch {
+                    std.NotFound { .. } => IgnoreLevel { base_rel: "", rules: [] },
+                }
+            }
+            continue
+        }
+        let ix = stack[top].next_ix
+        stack[top].next_ix = ix + 1u64
+
+        let name = stack[top].entries[ix].name.clone()
+        let kind = stack[top].entries[ix].kind
+        if name == ".git" {
+            continue
+        }
+        let rel = if stack[top].rel_dir.is_empty() {
+            name.clone()
+        } else {
+            "${stack[top].rel_dir}/${name}"
+        }
+        let full = std.path.join_in(flavor, stack[top].abs_dir, name)
+        let is_dir = kind == .Dir
+        if use_git_ignore && is_ignored(levels, rel, name, is_dir) {
+            continue
+        }
+        if is_dir {
+            let sub_entries = try { std.sys.Fs.list(full)? } catch { std.sys.IoError { .. } => [] }
+            let sub_pushed = false
+            if use_git_ignore {
+                let has_gi = false
+                for e in sub_entries {
+                    if e.name == ".gitignore" {
+                        has_gi = true
+                        break
+                    }
+                }
+                if has_gi {
+                    let rules = read_ignore_file(std.path.join_in(flavor, full, ".gitignore"))
+                    if rules.len() > 0u64 {
+                        levels.push(IgnoreLevel { base_rel: rel.clone(), rules })
+                        sub_pushed = true
+                    }
+                }
+            }
+            stack.push(WalkFrame {
+                abs_dir: full,
+                rel_dir: rel,
+                entries: sub_entries,
+                next_ix: 0u64,
+                pushed_ignore: sub_pushed,
+            })
+        } else if kind == .File {
+            files.push(rel)
+        }
+    }
+
+    files
+}
+
+/// Lists all non-ignored relative file paths in `root`, sorted lexicographically.
+pub fn list_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Fail } {
+    if !is_dir_path(root) {
+        fail Fail { message: "not a directory: ${root}" }
+    }
+    let files = walk_files(root, MAX_FILES)
+    files.sort()
+    files
+}
+
+priv fn find_ascii_ci(hay: [u8], needle_lower: [u8]) -> Option<u64> {
+    let hn = hay.len
+    let nn = needle_lower.len
+    if nn == 0u64 || nn > hn {
+        return .None
+    }
+    let first = needle_lower[0u64]
+    let limit = hn - nn + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        if ascii_lower_byte(hay[i]) == first {
+            let j: u64 = 1u64
+            while j < nn && ascii_lower_byte(hay[i + j]) == needle_lower[j] {
+                j = j + 1u64
+            }
+            if j == nn {
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n && count < max_chars {
+        let dec = std.text.decode_char(s, pos)
+        pos = pos + dec.len
+        count = count + 1u64
+    }
+    s[0u64..pos].clone()
+}
+
+/// Case-insensitive literal search across non-ignored UTF-8 files.
+pub fn search(root: str, query: str, limit: u64) -> Vec<SearchHit> needs { std.sys.Fs } fails { Fail } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() || !is_dir_path(root) {
+        return []
+    }
+    let cap = std.num.clamp(limit, 1u64, 500u64)
+    let needle_lower = to_ascii_lower(trimmed)
+    let needle_bytes: [u8] = needle_lower
+    let flavor = std.path.host_flavor()
+
+    let files = walk_files(root, MAX_FILES)
+    let hits: Vec<SearchHit> = []
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+
+    for rel in files {
+        if hits.len() >= cap {
+            break
+        }
+        let full = std.path.join_in(flavor, root, rel)
+        let size_ok = try {
+            let st = std.sys.Fs.stat(full)?
+            st.kind == .File && st.len <= MAX_SEARCH_FILE_BYTES
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !size_ok {
+            continue
+        }
+        buf.clear()
+        let read_ok = try {
+            std.sys.Fs.read_into(full, mut buf)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !read_ok {
+            continue
+        }
+        let raw = buf.view_of()
+        let probe_len = std.num.min(raw.len, 4096u64)
+        let has_nul = false
+        for pi in 0u64..probe_len {
+            if raw[pi] == 0u8 {
+                has_nul = true
+                break
+            }
+        }
+        if has_nul {
+            continue
+        }
+        if find_ascii_ci(raw, needle_bytes) is .None {
+            continue
+        }
+        let text_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(raw)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(text) = text_opt else { continue }
+
+        let line_no: u32 = 0u32
+        for line in text.lines() {
+            line_no = line_no + 1u32
+            let lb: [u8] = line
+            if find_ascii_ci(lb, needle_bytes) is .Some(col0) {
+                hits.push(SearchHit {
+                    path: rel.clone(),
+                    line: line_no,
+                    col: (col0 + 1u64).to_u32(),
+                    preview: truncate_chars(line.trim(), 160u64),
+                })
+                if hits.len() >= cap {
+                    break
+                }
+            }
+        }
+    }
+
+    hits
+}
+
+priv fn should_skip_discover_dir(name: str) -> bool {
+    name.starts_with(".")
+        || name == "node_modules"
+        || name == "target"
+        || name == "dist"
+        || name == "build"
+        || name == "vendor"
+        || name == "AppData"
+        || name == "Library"
+        || name == "Program Files"
+        || name == "Program Files (x86)"
+        || name == "Windows"
+        || name == "venv"
+        || name == "__pycache__"
+}
+
+pub fn default_roots(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let names: [str; 14] = [
+        "Desktop", "Documents", "code", "Code", "projects", "Projects", "dev", "src",
+        "repos", "work", "github", "GitHub", "source/repos", "workspace",
+    ]
+    let roots: Vec<str> = []
+    for n in names {
+        let p = std.path.join_in(flavor, home, n)
+        if is_dir_path(p) {
+            roots.push(p)
+        }
+    }
+    roots
+}
+
+pub fn discover_repos_in(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let repos: Vec<str> = []
+    let queue_dirs: Vec<str> = []
+    let queue_depths: Vec<u64> = []
+    for r in roots {
+        queue_dirs.push(r.clone())
+        queue_depths.push(0u64)
+    }
+
+    let head: u64 = 0u64
+    let visited: u64 = 0u64
+    while head < queue_dirs.len() {
+        let dir = queue_dirs[head].clone()
+        let depth = queue_depths[head]
+        head = head + 1u64
+        visited = visited + 1u64
+        if visited > MAX_DISCOVER_DIRS || repos.len() >= MAX_DISCOVER_REPOS {
+            break
+        }
+        let git_path = std.path.join_in(flavor, dir, ".git")
+        let has_git = try { std.sys.Fs.exists(git_path)? } catch { std.sys.IoError { .. } => false }
+        if has_git {
+            repos.push(dir)
+            continue
+        }
+        if depth >= MAX_DISCOVER_DEPTH {
+            continue
+        }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            if e.kind != .Dir {
+                continue
+            }
+            if should_skip_discover_dir(e.name) {
+                continue
+            }
+            queue_dirs.push(std.path.join_in(flavor, dir, e.name))
+            queue_depths.push(depth + 1u64)
+        }
+    }
+
+    repos.sort_by { (a: str, b: str) -> Ordering =>
+        to_ascii_lower(a).cmp(to_ascii_lower(b))
+    }
+    let deduped: Vec<str> = []
+    for r in move repos {
+        if deduped.len() == 0u64 || !eq_ignore_ascii_case(deduped[deduped.len() - 1u64], r) {
+            deduped.push(move r)
+        }
+    }
+    deduped
+}
+
+/// Discovers git repositories under standard project roots inside `home`.
+pub fn discover_repos(home: str) -> Vec<str> needs { std.sys.Fs } {
+    discover_repos_in(default_roots(home))
+}

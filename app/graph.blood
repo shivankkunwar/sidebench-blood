@@ -1,0 +1,16 @@
+/// The commit graph with branches, remotes and commit menus.
+namespace sidebench
+@derive(Copy, Eq, Show) pub enum GraphAct { Toggle, Row(u32) }
+pub struct Graph { open: bool }
+pub fn Graph.new() -> Graph { Graph { open: true } }
+pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) { let _ = f.text(r.x + 20.0, r.y, r.w, 22.0, "GRAPH", ink(0xCCCCCC, 11.0)) }
+pub fn App.graph_act(mut m: App, a: GraphAct) { m.dirty = true }
+/// Right click on a row.
+pub fn App.graph_menu(mut m: App, a: GraphAct, x: f32, y: f32) { m.dirty = true }
+pub fn App.run_menu(mut m: App, cmd: MenuCmd) { m.dirty = true }
+pub fn App.on_commit_files(mut m: App, hash: str, move files: Vec<core.CommitFile>) { m.dirty = true }
+pub fn App.create_branch(mut m: App) { m.dirty = true }
+/// Escape in the filter or new-branch box.
+pub fn App.close_graph_field(mut m: App, id: FieldId) { m.dirty = true }
+/// The space points at another folder: forget what was open.
+pub fn App.graph_reset(mut m: App) { m.graph = Graph.new() }

@@ -1,0 +1,9 @@
+/// Quick open: find a file by a few letters of its name.
+namespace sidebench
+pub struct Quick { at: u32 }
+pub fn Quick.new() -> Quick { Quick { at: 0u32 } }
+pub fn App.open_quick(mut m: App) { m.ensure_files(false); m.top = .Quick; m.fields[FieldId.Quick.ix()].put(""); m.focus_on(.Field(.Quick)); m.quick_changed() }
+pub fn view_quick(m: App, mut f: Frame) {}
+pub fn App.quick_changed(mut m: App) { m.dirty = true }
+pub fn App.move_quick(mut m: App, down: bool) { m.dirty = true }
+pub fn App.pick_quick(mut m: App, row: u32) { m.close_top() }

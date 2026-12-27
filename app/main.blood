@@ -1,0 +1,69 @@
+/// Sidebench: split terminals for CLI agents next to a git review workbench.
+namespace sidebench
+
+pub const VERSION: str = "0.2.0"
+
+const HELP: str = "Sidebench: split terminals for CLI agents, next to a git review workbench.
+
+    sidebench [FOLDER]
+
+    FOLDER              open this folder as a new space
+    --config DIR        keep layout and settings here
+    --size WxH          window size, 1280x800 when not given
+    --headless          draw without a window
+    --script FILE       run steps from a file (see app/drive.blood)
+    --version, --help
+"
+
+fn parse(words: Vec<str>) -> Result<Options, str> needs { std.sys.Env, std.sys.Fs } {
+    let o = Options { headless: false, w: 1280.0, h: 800.0, dir: core.config_dir(), script: .None, folder: .None }
+    let i = 0u64
+    while i < words.len() {
+        let w = words[i].clone()
+        let next = if i + 1u64 < words.len() { words[i + 1u64].clone() } else { "" }
+        i += 1u64
+        match w {
+            "--headless" => o.headless = true,
+            "--config" => { o.dir = next.clone(); i += 1u64 }
+            "--size" => {
+                let x = next.find("x") ?? next.len()
+                o.w = number(next[0u64..x])
+                o.h = if x < next.len() { number(next[x + 1u64..next.len()]) } else { 0.0 }
+                if o.w < 100.0 || o.h < 100.0 { return .Err("--size needs a size like 1280x800") }
+                i += 1u64
+            }
+            "--script" => {
+                o.script = try { .Some(std.sys.Fs.read_text(next)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+                if o.script is .None { return .Err("cannot read ${next}") }
+                i += 1u64
+            }
+            _ => {
+                if w.starts_with("-") { return .Err("unknown option ${w}, try --help") }
+                let p = try { std.sys.Fs.resolve(w)? } catch { std.sys.IoError { .. } => w.clone() }
+                if !is_dir(p) { return .Err("no such folder: ${w}") }
+                o.folder = .Some(p)
+            }
+        }
+    }
+    .Ok(o)
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc,
+        pty.PtySys, ui.terminal.KittyTransferSys, ui.WindowHost, ui.desktop.DesktopSys, HostPost, std.Log.Null,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        provide { ui.desktop.Host.Live } {
+            std.sys.Process.ignore_sigpipe()
+            let words = std.os.args()
+            if words.contains("--help") { print_out(HELP); return 0u8 }
+            if words.contains("--version") { print_out("sidebench ${VERSION}\n"); return 0u8 }
+            match parse(words) {
+                .Ok(o) => run(o),
+                .Err(why) => { complain(why); 2u8 }
+            }
+        }
+    }
+}

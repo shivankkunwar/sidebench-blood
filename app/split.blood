@@ -1,0 +1,37 @@
+/// Turns a space's split tree into rectangles. Ratios live in the saved settings, keyed by the
+/// path from the root ("r", "r0", "r01"), exactly like the original app.
+namespace sidebench
+
+@derive(Copy) pub struct Slot { id: u32, r: ui.Rect }
+/// A bar between two halves. `area` is the space both halves share.
+pub struct Bar { r: ui.Rect, area: ui.Rect, row: bool, key: str }
+
+pub const BAR: f32 = 2.0
+pub const RATIO_MIN: f32 = 15.0
+pub const RATIO_MAX: f32 = 85.0
+
+pub fn split_key(space: u32, path: str) -> str { "sb.split.${space}.${path}" }
+
+pub fn lay_out(n: core.Node, space: u32, path: str, r: ui.Rect, prefs: core.Prefs, mut slots: Vec<Slot>, mut bars: Vec<Bar>) {
+    match n {
+        .Pane { id } => slots.push(Slot { id, r }),
+        .Split { axis, first, second } => {
+            let key = split_key(space, path)
+            let pct = prefs.get(key, 50.0, RATIO_MIN, RATIO_MAX) / 100.0
+            let row = axis == core.Axis.Row
+            let (a, b, bar) = if row {
+                let w = snap((r.w - BAR) * pct)
+                (ui.Rect.new(r.x, r.y, w, r.h), ui.Rect.new(r.x + w + BAR, r.y, std.f32.max(0.0, r.w - w - BAR), r.h), ui.Rect.new(r.x + w, r.y, BAR, r.h))
+            } else {
+                let h = snap((r.h - BAR) * pct)
+                (ui.Rect.new(r.x, r.y, r.w, h), ui.Rect.new(r.x, r.y + h + BAR, r.w, std.f32.max(0.0, r.h - h - BAR)), ui.Rect.new(r.x, r.y + h, r.w, BAR))
+            }
+            bars.push(Bar { r: bar, area: r, row, key })
+            lay_out(first, space, "${path}0", a, prefs, mut slots, mut bars)
+            lay_out(second, space, "${path}1", b, prefs, mut slots, mut bars)
+        }
+    }
+}
+
+/// Whole points keep lines sharp.
+pub fn snap(x: f32) -> f32 { std.f32.floor(std.f32.max(0.0, x) + 0.5) }

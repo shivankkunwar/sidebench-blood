@@ -1,0 +1,130 @@
+namespace core
+
+test "run_job handles status diff pair doc save git ops and errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-job-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cwd = tmp.path().clone()
+        init_test_repo(cwd)?
+
+        // Toplevel, Status, ListFiles, Search, Branches, Log, CommitFiles, Blob
+        assert run_job(cwd, .Toplevel { cwd: cwd.clone() }) == .Toplevel(std.sys.Fs.resolve(cwd)?)
+        assert match run_job(cwd, .Status) {
+            .Status(st) => st.is_repo && st.branch == "main" && st.files.is_empty(),
+            _ => false,
+        }
+        assert match run_job(cwd, .ListFiles) {
+            .Files(fs) => fs.contains("hello.txt"),
+            _ => false,
+        }
+        assert match run_job(cwd, .Search { query: "line2", limit: 10u64 }) {
+            .Hits { query, hits } => query == "line2" && hits.len() == 1u64 && hits[0u64].line == 2u32,
+            _ => false,
+        }
+        assert match run_job(cwd, .Branches) {
+            .Branches(bs) => bs.len() == 1u64 && bs[0u64].name == "main" && bs[0u64].current,
+            _ => false,
+        }
+        let head_hash = match run_job(cwd, .Log { limit: 10u64 }) {
+            .Log(rows) => {
+                assert rows.len() == 1u64
+                rows[0u64].hash.clone()
+            },
+            _ => {
+                assert false
+                ""
+            },
+        }
+        assert match run_job(cwd, .CommitFiles { hash: head_hash.clone() }) {
+            .CommitFiles { hash, files } => hash == head_hash && files.len() == 1u64,
+            _ => false,
+        }
+        assert run_job(cwd, .Blob { rev_spec: "HEAD:hello.txt" }) == .Blob(.Some("line1\nline2\nline3\n"))
+        assert run_job(cwd, .CommitAct { hash: head_hash, action: .Message, name: "" }) == .Did("initial commit")
+
+        // Create, Open, Save, DiffPair (HEAD vs working file)
+        assert run_job(cwd, .Create { rel: "notes/todo.txt", is_dir: false }) == .Did("")
+        let hash = match run_job(cwd, .Open { rel: "hello.txt" }) {
+            .Opened(d) => d.hash.clone(),
+            _ => {
+                assert false
+                ""
+            },
+        }
+        assert match run_job(cwd, .Save {
+            rel: "hello.txt",
+            text: "line1\nedited\nline3\n",
+            expected_hash: .Some(hash),
+            crlf: false,
+            has_bom: false,
+            format: false,
+        }) {
+            .Saved(.Saved { .. }) => true,
+            _ => false,
+        }
+
+        assert match run_job(cwd, .DiffPair { left: .Some("HEAD:hello.txt"), right: .None, rel: "hello.txt" }) {
+            .Pair { left, right, doc } =>
+                left == .Some("line1\nline2\nline3\n")
+                    && right == .Some("line1\nedited\nline3\n")
+                    && doc.is_some(),
+            _ => false,
+        }
+
+        // SetIndex, Stage, Unstage, Discard, SwitchBranch, Commit
+        assert run_job(cwd, .SetIndex { rel: "hello.txt", content: "line1\nedited\nline3\n" }) == .Did("")
+        assert run_job(cwd, .Unstage { paths: ["hello.txt"] }) == .Did("")
+        assert run_job(cwd, .Stage { rel: "hello.txt" }) == .Did("")
+        assert run_job(cwd, .Unstage { paths: [] }) == .Did("")
+        assert run_job(cwd, .Discard { files: [("hello.txt", false)] }) == .Did("")
+        assert run_job(cwd, .Open { rel: "hello.txt" }) is .Opened(Doc { text: "line1\nline2\nline3\n", .. })
+        assert run_job(cwd, .SwitchBranch { name: "topic", create: true }) == .Did("")
+        assert match run_job(cwd, .Commit { message: "add todo", stage_all_if_none: true }) {
+            .Did(msg) => !msg.is_empty(),
+            _ => false,
+        }
+
+        assert run_job(cwd, .Discover { home: cwd.clone() }) == .Repos([])
+
+        // Errors become Done.Failed instead of raising
+        assert match run_job(cwd, .Open { rel: "../escape.txt" }) {
+            .Failed(msg) => msg == "path escapes workspace root",
+            _ => false,
+        }
+    }
+}
+
+test "a port with a listener is open, others are not" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert run_job("", .Ports { ports: [port, 1u16] }) == .OpenPorts([port])
+    }
+}
+
+test "run_job is callable inside a task fork using only shareable services" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-fork-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cwd = tmp.path().clone()
+        init_test_repo(cwd)?
+
+        scope {
+            let cwd1 = cwd.clone()
+            let cwd2 = cwd.clone()
+            let t1 = fork { run_job(cwd1, .Status) }
+            let t2 = fork { run_job(cwd2, .ListFiles) }
+            let r1 = std.tasks.Task.join_ok(move t1)
+            let r2 = std.tasks.Task.join_ok(move t2)
+            assert match r1 {
+                .Status(st) => st.is_repo && st.branch == "main",
+                _ => false,
+            }
+            assert match r2 {
+                .Files(fs) => fs.contains("hello.txt"),
+                _ => false,
+            }
+        }
+    }
+}

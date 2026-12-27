@@ -1,0 +1,5 @@
+/// Sidebench workspace: `app` is ours; `pkg/ui` is a trimmed, patched copy of Blood 0.0.25's native UI (see pkg/ui/VENDOR.md).
+Workspace {
+    members: ["app", "core", "code", "pkg/vt", "pkg/pty", "pkg/ui", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens", "pkg/ui/terminal", "pkg/ui/desktop"]
+    toolchain: "0.0.25"
+}
