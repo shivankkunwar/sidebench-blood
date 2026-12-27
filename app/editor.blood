@@ -301,7 +301,7 @@ fn Ed.go_key(mut e: Ed, key: i32, k: i32, mods: u32, mac: bool, page: u32) -> bo
     let alt = (mods & 4u32) != 0u32
     let word = if mac { alt } else { main }
     if main && alt && (key == KEY_UP || key == KEY_DOWN) { return e.add_caret(key == KEY_DOWN) }
-    if alt && !word && (key == KEY_UP || key == KEY_DOWN) { return false }
+    if alt && (key == KEY_UP || key == KEY_DOWN) { return false }
     let go = match key {
         KEY_LEFT => Option<code.Move>.Some(if mac && main { code.Move.LineStart } else if word { .WordLeft } else { .Left }),
         KEY_RIGHT => Option<code.Move>.Some(if mac && main { code.Move.LineEnd } else if word { .WordRight } else { .Right }),

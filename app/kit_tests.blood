@@ -71,3 +71,14 @@ test "windows key mode lets go of every typed character" {
     vt.encode_key_into(vt.KeyEvent { key: .Char(46u32), text: "." }, vt.KeyEncodeConfig { modes }, mut out)
     assert std.text.from_utf8_lossy(out) == "\x1b[190;52;46;1;0;1_\x1b[190;52;46;0;0;1_"
 }
+
+test "option and arrow move the line on a Mac too" {
+    for mac in [true, false] {
+        let (key, mods) = chord("alt+down", mac)
+        let e = Ed.new("a.txt", false)
+        e.right = code.Buffer.new("one\ntwo\n")
+        assert !e.go_key(key, key, mods, mac, 10u32)
+        assert e.edit_key(key, key, mods, mac, 1u64)
+        assert e.right.equals("two\none\n")
+    }
+}

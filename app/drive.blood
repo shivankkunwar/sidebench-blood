@@ -145,7 +145,8 @@ pub fn chord(s: str, mac: bool) -> (i32, u32) {
     for w in s.split("+") {
         match w {
             "main" => mods |= if mac { 1u32 } else { 4u32 },
-            "ctrl" | "cmd" => mods |= 1u32,
+            "cmd" => mods |= 1u32,
+            "ctrl" => mods |= if mac { 8u32 } else { 1u32 },
             "shift" => mods |= 2u32,
             "alt" => mods |= 4u32,
             "enter" => code = KEY_ENTER,
