@@ -1,7 +1,7 @@
 /// Sidebench: split terminals for CLI agents plus a git review workbench, native on `pkg/ui`.
 Package {
     name: "sidebench"
-    version: "0.2.0"
+    version: "0.2.1"
     src: "."
     entry: "sidebench.main"
     deps: [

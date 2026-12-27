@@ -1,7 +1,7 @@
 /// Sidebench: split terminals for CLI agents next to a git review workbench.
 namespace sidebench
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 const HELP: str = "Sidebench: split terminals for CLI agents, next to a git review workbench.
 

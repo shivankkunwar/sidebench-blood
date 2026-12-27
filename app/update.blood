@@ -201,6 +201,7 @@ pub fn Desk.on_host(mut d: Desk, ev: ui.engine.HostEvent, ime: str) {
 }
 
 pub fn App.resize(mut m: App, w: f32, h: f32) {
+    if w < 10.0 || h < 10.0 { return }
     if m.w == w && m.h == h { return }
     m.w = w
     m.h = h

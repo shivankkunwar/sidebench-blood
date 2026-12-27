@@ -102,6 +102,7 @@ pub fn run(move opt: Options) -> u8
     if !sh.is_open() { complain("cannot open a window"); return 2u8 }
     let (font, gauge) = bind_fonts(mut sh, opt.dir, opt.headless)
     let scene = ui.Scene.open<u64>(4096u64, opt.w, opt.h)
+    scene.set_pixel_scale(font.m.scale_factor)
     let app = App.new(move lay, move prefs, font)
     app.w = opt.w
     app.h = opt.h
@@ -219,6 +220,10 @@ fn Run.main_loop(mut r: Run, shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShare
                     r.draw_now()
                     if !r.sh.screenshot(path) { complain("cannot write ${path}"); return 4u8 }
                 }
+                .Resize { w, h } => {
+                    r.sh.set_logical_size(w.to_u32(), h.to_u32())
+                    let _ = r.sh.post_event(ui.engine.EV_RESIZE, 0u32, (w * 16.0).to_i32(), (h * 16.0).to_i32())
+                }
                 .Bench { times, code, mods } => r.bench(times, code, mods),
                 .Frames => print_out("frames ${r.frames}\n"),
                 .Say(s) => { print_out("${s}\n") }
@@ -241,8 +246,10 @@ fn Run.main_loop(mut r: Run, shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShare
             let text = r.typed(ev.kind)
             r.desk.on_host(ev, text)
             if ev.kind == ui.engine.EV_RESIZE {
+                r.sync_scene_size()
                 r.ime = ui.Rect.zero()
                 let scale = window_scale(r.sh, r.opt.headless)
+                r.scene.set_pixel_scale(scale)
                 if scale != r.desk.app.font.m.scale_factor { r.rescale() }
             }
         }
@@ -363,8 +370,19 @@ fn Run.present(mut r: Run, now: u64, began: u64) needs { ui.WindowHost, std.sys.
     }
 }
 
+fn ignore_msg(mut _d: Desk, move _m: u64, move c: ui.Cmds<u64>) -> ui.Cmds<u64> { c }
+
+/// Keep the GPU scene's viewport equal to the window size.
+fn Run.sync_scene_size(mut r: Run) {
+    let vp = r.scene.vp()
+    if vp.w != r.desk.app.w || vp.h != r.desk.app.h {
+        r.scene.input_with(mut r.desk, ui.Input.Resize { width: r.desk.app.w, height: r.desk.app.h }, show, ignore_msg)
+    }
+}
+
 /// Lay the frame out and turn it into draw commands: all work before the graphics card.
 fn Run.build(mut r: Run) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    r.sync_scene_size()
     r.desk.draw()
     r.scene.invalidate()
     r.scene.step_host_with(r.desk, mut r.sh, show)

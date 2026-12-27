@@ -6,7 +6,7 @@
 Every scenario makes fresh git repositories, plays mouse and keyboard steps (see app/drive.blood),
 and then looks at the screen text, the files, git and the metrics log. Needs Python 3.9 and git.
 """
-import argparse, json, os, pathlib, platform, re, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, pathlib, platform, re, shutil, struct, subprocess, sys, tempfile, time, zlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WINDOWS = platform.system() == "Windows"
@@ -73,9 +73,13 @@ class World:
         out = []
         for i, line in enumerate(l.strip() for l in steps.strip().splitlines()):
             if line.startswith("shot"):
+                label = line[4:].strip()
+                if label and os.path.isabs(label):
+                    out.append(f"shot {label}")
+                    continue
                 if not self.shots:
                     continue
-                label = line[4:].strip() or str(i)
+                label = label or str(i)
                 line = f"shot {self.shots / (self.name + '-' + label + '.png')}"
             line = re.sub(r"^key main\+", f"key {MAIN}+", line)
             line = re.sub(r"^bench (\d+) main\+", rf"bench \1 {MAIN}+", line)
@@ -701,6 +705,108 @@ def not_a_repository(w):
     w.run("until plain\nkey main+shift+g\nuntil Not a git repository\nshot plain", folder=plain)
     git(plain, "init", "-q", "-b", "main")
     w.run("until plain\nkey main+shift+g\nuntil a.txt\nshot empty", folder=plain)
+
+
+def read_png_rgba(path):
+    """Decode an 8-bit non-interlaced RGB or RGBA PNG using stdlib only."""
+    data = pathlib.Path(path).read_bytes()
+    need(data[:8] == b"\x89PNG\r\n\x1a\n", f"not a PNG: {path}")
+    pos, w, h, ctype, raw = 8, 0, 0, 0, bytearray()
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            w, h, depth, ctype = struct.unpack(">IIBB", chunk[:10])
+            need(depth == 8 and ctype in (2, 6), f"unsupported PNG format depth={depth} ctype={ctype}")
+        elif kind == b"IDAT":
+            raw.extend(chunk)
+        elif kind == b"IEND":
+            break
+    bpp = 4 if ctype == 6 else 3
+    stride = w * bpp
+    buf = zlib.decompress(bytes(raw))
+    out = bytearray(w * h * 4)
+    prev = bytes(stride)
+    for y in range(h):
+        off = y * (stride + 1)
+        f = buf[off]
+        row = bytearray(buf[off + 1:off + 1 + stride])
+        if f == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif f == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif f == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif f == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        prev = bytes(row)
+        dst = y * w * 4
+        if bpp == 4:
+            out[dst:dst + w * 4] = row
+        else:
+            for x in range(w):
+                out[dst + x * 4:dst + x * 4 + 4] = bytes((row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 255))
+    return w, h, out
+
+
+def pixel_at(img, pt_x, pt_y, scale=2):
+    w, h, rgba = img
+    x, y = min(w - 1, max(0, int(pt_x * scale))), min(h - 1, max(0, int(pt_y * scale)))
+    i = (y * w + x) * 4
+    return tuple(rgba[i:i + 4])
+
+
+@scenario
+def window_resize(w):
+    """Growing and shrinking an open window (e.g. entering and leaving full screen) fills the whole canvas."""
+    grown = w.dir / "grown.png"
+    review = w.dir / "review.png"
+    shrunk = w.dir / "shrunk.png"
+    w.run(
+        f"until repo-alpha\n"
+        f"resize 1600 1000\n"
+        f"wait 150\n"
+        f"shot {grown}\n"
+        f"shot grown\n"
+        f"key main+e\n"
+        f"open src/app.ts\n"
+        f"until greeting\n"
+        f"shot {review}\n"
+        f"shot review\n"
+        f"resize 1100 700\n"
+        f"wait 150\n"
+        f"shot {shrunk}\n"
+        f"shot shrunk\n",
+        size="960x640",
+    )
+    img = read_png_rgba(grown)
+    need((img[0], img[1]) == (3200, 2000), f"grown size {img[0]}x{img[1]}")
+    # Points outside the original 960x640 window must be painted, not transparent/empty.
+    for name, pt in [("top-bar-right", (1500, 18)), ("right-pane", (1400, 400)), ("bottom-pane", (500, 850)), ("bottom-right-status", (1500, 990))]:
+        px = pixel_at(img, *pt)
+        need(px[3] == 255 and (px[0] + px[1] + px[2]) > 0, f"unpainted pixel at {name} {pt}: {px}")
+    rev = read_png_rgba(review)
+    need((rev[0], rev[1]) == (3200, 2000), f"review size {rev[0]}x{rev[1]}")
+    for name, pt in [("review-right", (1450, 500)), ("review-bottom", (900, 900))]:
+        px = pixel_at(rev, *pt)
+        need(px[3] == 255 and (px[0] + px[1] + px[2]) > 0, f"unpainted pixel at {name} {pt}: {px}")
+    sh = read_png_rgba(shrunk)
+    need((sh[0], sh[1]) == (2200, 1400), f"shrunk size {sh[0]}x{sh[1]}")
+    px = pixel_at(sh, 1050, 690)
+    need(px[3] == 255 and (px[0] + px[1] + px[2]) > 0, f"unpainted pixel after shrink: {px}")
 
 
 @scenario
