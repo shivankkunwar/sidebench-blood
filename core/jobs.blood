@@ -121,7 +121,11 @@ priv fn run_job_inner(cwd: str, move job: Job) -> Done needs { std.sys.Fs, std.s
         .CommitAct { hash, action, name } => .Did(commit_action(cwd, hash, action, name)?),
         .DiffPair { left, right, rel } => {
             let left_text: Option<str> = match left {
-                .Some(spec) => read_blob(cwd, spec)?,
+                .Some(spec) => match read_blob(cwd, spec)? {
+                    .Some(t) => .Some(t),
+                    // A file with a merge conflict has no plain index entry: compare with our side.
+                    .None => if spec.starts_with(":./") { read_blob(cwd, ":2${spec}")? } else { .None },
+                },
                 .None => .None,
             }
             match right {

@@ -96,9 +96,9 @@ fn commit_placeholder(branch: str) -> str {
 }
 
 fn scm_icon_btn(mut f: Frame, x: f32, y: f32, glyph: u32, tip: str, act: Act, disabled: bool, show_glyph: bool) {
+    if !show_glyph { return }
     let r = ui.Rect.new(x, y, 22.0, 22.0)
     let hot = f.spot(r, act, tip)
-    if !show_glyph { return }
     if hot && !disabled { f.round(r, 5.0, rgb(0x5A5D5E, 0.31)) }
     f.icon(x, y, 22.0, 22.0, glyph, 16.0, rgb(0xCCCCCC, if disabled { 0.4 } else { 1.0 }))
 }

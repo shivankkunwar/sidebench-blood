@@ -1547,6 +1547,13 @@ priv fn word_prefix_before(ln: str, col: u64) -> (u64, str) {
     (start, ln[start..col].clone())
 }
 
+/// The part of a word left of the caret.
+pub fn typed_word(b: Buffer) -> str {
+    let head: Pos = b.main().head
+    let (_, w) = word_prefix_before(b.line(head.line), head.col.to_u64())
+    w
+}
+
 priv fn starts_with_ignore_ascii_case(word: str, prefix: str) -> bool {
     if word.len() < prefix.len() { return false }
     std.text.eq_ignore_ascii_case(word[0u64..prefix.len()], prefix)

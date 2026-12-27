@@ -23,7 +23,7 @@ pub fn view_editor(m: App, mut f: Frame, r: ui.Rect) {
         let _ = f.scroll(ui.Rect.new(r.x, r.y, r.w - g.map.w, r.h), .EdY, y, h)
         f.unclip()
         if m.ed_view.finding { view_find(m, mut f, e, g) }
-        if !m.ed_view.words.is_empty() && m.now >= m.ed_view.words_at && m.focus == .Editor { view_words(m, mut f) }
+        if !m.ed_view.words.is_empty() && m.now >= m.ed_view.words_at && m.focus == .Editor { view_words(m, mut f, code.typed_word(e.right)) }
     }
 }
 
@@ -308,7 +308,7 @@ fn view_find(m: App, mut f: Frame, e: Ed, g: Geo) {
 }
 
 /// Words that would finish the one being typed.
-fn view_words(m: App, mut f: Frame) {
+fn view_words(m: App, mut f: Frame, word: str) {
     let c = f.caret ?? return
     let n = m.ed_view.words.len()
     let shown = std.num.min(n, 8u64)
@@ -318,7 +318,9 @@ fn view_words(m: App, mut f: Frame) {
     for i in first..first + shown { w = std.f32.max(w, f.width(m.ed_view.words[i], ink(INK, 12.0, .Mono)) + 20.0) }
     let h = shown.to_f32() * 20.0 + 4.0
     let y = if c.y + c.h + h + 4.0 > m.h - STATUS_H { c.y - h - 2.0 } else { c.y + c.h + 2.0 }
-    let r = ui.Rect.new(std.f32.min(c.x - 8.0, m.w - w - 8.0), y, w, h)
+    // Under the start of the word being typed.
+    let typed = cells(word, 0u64, word.len()) * m.font.m.cell_w
+    let r = ui.Rect.new(std.f32.min(c.x - typed - 10.0, m.w - w - 8.0), y, w, h)
     f.lift()
     shadow(mut f, r, 4.0)
     f.boxed(r, 4.0, rgb(0x161616), veil(LINE_STRONG))

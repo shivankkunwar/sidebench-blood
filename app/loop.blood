@@ -216,6 +216,7 @@ fn Run.main_loop(mut r: Run, shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShare
                     r.draw_now()
                     if !r.sh.screenshot(path) { complain("cannot write ${path}"); return 4u8 }
                 }
+                .Bench { times, code, mods } => r.bench(times, code, mods),
                 .Say(s) => { print_out("${s}\n") }
                 .Stop(why) => { if why.is_empty() { r.desk.app.quit = true } else { complain(why); return 1u8 } }
             }
@@ -366,6 +367,21 @@ fn Run.draw_now(mut r: Run) needs { ui.WindowHost } {
     if !r.sh.has_pending_submit() { for i in 0u64..r.desk.app.terms.len() { if r.desk.app.terms[i].seen { r.desk.app.terms[i].st.mark_presented() } } }
     let _ = r.sh.set_cursor(r.desk.cursor())
     r.tell_ime()
+}
+
+/// How long one press takes, from the key to the finished frame.
+fn Run.bench(mut r: Run, times: u32, code: i32, mods: u32) needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+    let all = Vec.new<u64>()
+    for _ in 0u32..times {
+        let from = std.sys.Clock.now()
+        r.desk.press(code, mods)
+        r.draw_now()
+        all.push(std.sys.Clock.now() - from)
+    }
+    if all.is_empty() { return }
+    all.sort()
+    let at = [all[all.len() / 2u64], all[all.len() * 95u64 / 100u64], all[all.len() - 1u64]]
+    print_out("bench p50 ${ms(at[0u64])} ms, p95 ${ms(at[1u64])} ms, max ${ms(at[2u64])} ms\n")
 }
 
 /// Tell the input method where the caret is, so its window opens in the right place.
