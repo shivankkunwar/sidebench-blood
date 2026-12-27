@@ -39,8 +39,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define RING_COUNT            3u
-#define SWAPCHAIN_BUFFERS     3u
+// Sidebench: two of each (Blood has three). At most one frame waits (SWAPCHAIN_MAX_LATENCY), so a third only costs memory.
+#define RING_COUNT            2u
+#define SWAPCHAIN_BUFFERS     2u
 #define SWAPCHAIN_MAX_LATENCY 1u
 #define FRAME_LATENCY_WAIT_MS  100u
 #define FENCE_WAIT_TIMEOUT_MS  5000u
@@ -61,7 +62,7 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define MAX_IMAGE_DIM      16384u
 
 // Shader-visible SRV descriptor heap layout (342 slots total, 0 sampler heap):
-//   [0 .. 17]   : RING_COUNT(3) * 6 structured-buffer SRVs (t0..t5 per ring slot)
+//   [0 .. 17]   : RING_COUNT * 6 structured-buffer SRVs (t0..t5 per ring slot)
 //   [18]        : glyph atlas R8_UNORM SRV (t6)
 //   [19]        : dummy 1x1 transparent RGBA8 SRV (safe fallback for t7/t8)
 //   [20 .. 275] : MAX_IMAGES(256) uploaded image SRVs (t7)
@@ -196,6 +197,7 @@ typedef struct UiWinShared {
     ID3D12PipelineState *stroke_pso;
     ID3D12PipelineState *image_pso;
     ID3D12PipelineState *dcomp_pso;
+    SRWLOCK              late_lock;  // Guards the pipelines late_pso makes
     bool                 is_warp;
     uint32_t             ref_count;  // Live UiGpu / worker owners; guarded by g_dev_lock
     uint64_t             generation; // Monotonic generation ID (> 0)
@@ -477,22 +479,26 @@ static bool shared_create_pipelines(UiWinShared *s) {
     COM_RELEASE(blob);
     if (FAILED(hr) || !s->root_sig) return false;
 
-    s->quad_pso     = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_quad_fs, sizeof(ui_dxil_quad_fs), UI_BLEND_PREMUL);
-    s->vibrancy_pso = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_vibrancy_fs, sizeof(ui_dxil_vibrancy_fs), UI_BLEND_VIBRANCY);
-    s->tri_pso      = make_pso(s->device, s->root_sig, ui_dxil_tri_vs, sizeof(ui_dxil_tri_vs), ui_dxil_tri_fs, sizeof(ui_dxil_tri_fs), UI_BLEND_PREMUL);
-    s->glyph_pso    = make_pso(s->device, s->root_sig, ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs), ui_dxil_glyph_fs, sizeof(ui_dxil_glyph_fs), UI_BLEND_PREMUL);
-    s->glyph_ct_pso = make_pso(s->device, s->root_sig, ui_dxil_glyph_ct_vs, sizeof(ui_dxil_glyph_ct_vs), ui_dxil_glyph_ct_fs, sizeof(ui_dxil_glyph_ct_fs), UI_BLEND_CLEARTYPE);
-    s->stroke_pso   = make_pso(s->device, s->root_sig, ui_dxil_stroke_vs, sizeof(ui_dxil_stroke_vs), ui_dxil_stroke_fs, sizeof(ui_dxil_stroke_fs), UI_BLEND_PREMUL);
-    s->image_pso    = make_pso(s->device, s->root_sig, ui_dxil_image_vs, sizeof(ui_dxil_image_vs), ui_dxil_image_fs, sizeof(ui_dxil_image_fs), UI_BLEND_PREMUL);
-    s->dcomp_pso    = make_pso_ex(
-        s->device, s->root_sig,
-        ui_dxil_dcomp_vs, sizeof(ui_dxil_dcomp_vs),
-        ui_dxil_dcomp_fs, sizeof(ui_dxil_dcomp_fs),
-        DXGI_FORMAT_B8G8R8A8_UNORM, UI_BLEND_NONE, true, NULL
-    );
-    return s->quad_pso && s->vibrancy_pso && s->tri_pso && s->glyph_pso && s->glyph_ct_pso &&
-           s->stroke_pso && s->image_pso && s->dcomp_pso;
+    // Sidebench: only what every frame needs. The driver takes long to build each one, so
+    // late_pso makes the rest when a frame first uses them.
+    s->quad_pso  = make_pso(s->device, s->root_sig, ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs), ui_dxil_quad_fs, sizeof(ui_dxil_quad_fs), UI_BLEND_PREMUL);
+    s->glyph_pso = make_pso(s->device, s->root_sig, ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs), ui_dxil_glyph_fs, sizeof(ui_dxil_glyph_fs), UI_BLEND_PREMUL);
+    return s->quad_pso && s->glyph_pso;
 }
+
+// Make a pipeline on first use. NULL only if the device failed.
+static ID3D12PipelineState *late_pso(
+    UiWinShared *s, ID3D12PipelineState **slot,
+    const uint8_t *vs, size_t vs_len, const uint8_t *ps, size_t ps_len,
+    DXGI_FORMAT fmt, UiBlendMode blend
+) {
+    AcquireSRWLockExclusive(&s->late_lock);
+    if (!*slot) *slot = make_pso_ex(s->device, s->root_sig, vs, vs_len, ps, ps_len, fmt, blend, true, NULL);
+    ID3D12PipelineState *pso = *slot;
+    ReleaseSRWLockExclusive(&s->late_lock);
+    return pso;
+}
+#define LATE_PSO(s, slot, vs, ps, fmt, blend) late_pso((s), &(s)->slot, vs, sizeof(vs), ps, sizeof(ps), (fmt), (blend))
 
 static bool env_is_one(const char *name) {
     char buf[8];
@@ -979,16 +985,19 @@ static bool shader_blobs_any(const UiShaderBlobs *sb) {
     return false;
 }
 
-static void acquire_frame_psos(UiGpu *g, UiPsoSet *out, uint64_t *out_gen) {
-    ID3D12PipelineState *base[UI_PSO_COUNT] = {
-        g->shared->quad_pso,
-        g->shared->vibrancy_pso,
-        g->shared->tri_pso,
-        g->shared->glyph_pso,
-        g->shared->stroke_pso,
-        g->shared->image_pso,
-        g->shared->glyph_ct_pso,
-    };
+static void acquire_frame_psos(UiGpu *g, UiPsoSet *out, uint64_t *out_gen, const UiLastFrame *lf) {
+    UiWinShared *s = g->shared;
+    const DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    bool vibrancy = false;
+    for (uint32_t i = 0u; i < lf->base_q + lf->ov_q && !vibrancy; i++) vibrancy = g->quads[i].kind == 1u;
+    ID3D12PipelineState *base[UI_PSO_COUNT] = { 0 };
+    base[UI_PSO_QUAD]  = s->quad_pso;
+    base[UI_PSO_GLYPH] = s->glyph_pso;
+    if (vibrancy)                  base[UI_PSO_VIBRANCY] = LATE_PSO(s, vibrancy_pso, ui_dxil_quad_vs, ui_dxil_vibrancy_fs, fmt, UI_BLEND_VIBRANCY);
+    if (lf->base_t + lf->ov_t > 0u) base[UI_PSO_TRI]     = LATE_PSO(s, tri_pso, ui_dxil_tri_vs, ui_dxil_tri_fs, fmt, UI_BLEND_PREMUL);
+    if (lf->base_s + lf->ov_s > 0u) base[UI_PSO_STROKE]  = LATE_PSO(s, stroke_pso, ui_dxil_stroke_vs, ui_dxil_stroke_fs, fmt, UI_BLEND_PREMUL);
+    if (lf->base_i + lf->ov_i > 0u) base[UI_PSO_IMAGE]   = LATE_PSO(s, image_pso, ui_dxil_image_vs, ui_dxil_image_fs, fmt, UI_BLEND_PREMUL);
+    if (lf->ct_ready)              base[UI_PSO_GLYPH_CT] = LATE_PSO(s, glyph_ct_pso, ui_dxil_glyph_ct_vs, ui_dxil_glyph_ct_fs, fmt, UI_BLEND_CLEARTYPE);
     AcquireSRWLockShared(&g->pso_mu);
     for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) {
         ID3D12PipelineState *ov = g->override_psos[i];
@@ -2429,7 +2438,7 @@ static void draw_quads(
         bool is_vib = (g->quads[i].kind == 1u);
         uint32_t j = i + 1u;
         while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
-        ID3D12GraphicsCommandList_SetPipelineState(cmd, is_vib ? psos->pso[UI_PSO_VIBRANCY] : psos->pso[UI_PSO_QUAD]);
+        ID3D12GraphicsCommandList_SetPipelineState(cmd, is_vib && psos->pso[UI_PSO_VIBRANCY] ? psos->pso[UI_PSO_VIBRANCY] : psos->pso[UI_PSO_QUAD]);
         set_draw_cb(cmd, i, clip_cnt, 0u, 0u);
         ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
         i = j;
@@ -2440,7 +2449,7 @@ static void draw_simple(
     ID3D12GraphicsCommandList *cmd, ID3D12PipelineState *pso,
     uint32_t first, uint32_t count, uint32_t clip_cnt
 ) {
-    if (count == 0u) return;
+    if (count == 0u || !pso) return;
     ID3D12GraphicsCommandList_SetPipelineState(cmd, pso);
     set_draw_cb(cmd, first, clip_cnt, 0u, 0u);
     ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, count, 0u, first);
@@ -2474,7 +2483,7 @@ static void draw_images(
     UiGpu *g, ID3D12GraphicsCommandList *cmd, const UiPsoSet *psos,
     uint32_t first, uint32_t count, uint32_t clip_cnt
 ) {
-    if (count == 0u) return;
+    if (count == 0u || !psos->pso[UI_PSO_IMAGE]) return;
     ID3D12GraphicsCommandList_SetPipelineState(cmd, psos->pso[UI_PSO_IMAGE]);
     uint32_t i = first, end = first + count;
     while (i < end) {
@@ -2678,7 +2687,7 @@ static void encode_scene_pass(
     );
     // If a shader reload overrides glyph_vs/glyph_fs without supplying glyph_ct_vs/glyph_ct_fs,
     // route every glyph (including last_frame replays) through the custom glyph_pso.
-    bool use_ct = f->ct_ready && g->atlas_ct_tex != NULL
+    bool use_ct = f->ct_ready && g->atlas_ct_tex != NULL && psos->pso[UI_PSO_GLYPH_CT] != NULL
                && (!psos->owned[UI_PSO_GLYPH] || psos->owned[UI_PSO_GLYPH_CT]);
 
     // Base layer, then modal overlay layer: quads -> tris -> images -> strokes -> glyphs per band.
@@ -3585,7 +3594,7 @@ uint64_t ui_gpu_render(
 
     UiPsoSet psos = { 0 };
     uint64_t pso_gen = 0uLL;
-    acquire_frame_psos(g, &psos, &pso_gen);
+    acquire_frame_psos(g, &psos, &pso_gen, lf);
     encode_scene_pass(g, g->cmd, scene_rtv, lf, &psos);
 
     if (!use_offscreen) {
@@ -3596,9 +3605,12 @@ uint64_t ui_gpu_render(
             g->target_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             barrier_transition(g->cmd, sc_res, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
             ID3D12GraphicsCommandList_OMSetRenderTargets(g->cmd, 1u, &sc_rtv, FALSE, NULL);
-            ID3D12GraphicsCommandList_SetPipelineState(g->cmd, g->shared->dcomp_pso);
-            ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(g->cmd, 4u, srv_gpu(g, SRV_SLOT_TARGET));
-            ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 3u, 1u, 0u, 0u);
+            ID3D12PipelineState *dcomp = LATE_PSO(g->shared, dcomp_pso, ui_dxil_dcomp_vs, ui_dxil_dcomp_fs, DXGI_FORMAT_B8G8R8A8_UNORM, UI_BLEND_NONE);
+            if (dcomp) {
+                ID3D12GraphicsCommandList_SetPipelineState(g->cmd, dcomp);
+                ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(g->cmd, 4u, srv_gpu(g, SRV_SLOT_TARGET));
+                ID3D12GraphicsCommandList_DrawInstanced(g->cmd, 3u, 1u, 0u, 0u);
+            }
         }
 #ifdef UI_WIN_TEST
         if (g->test_capture_bb && sc_res) {
@@ -3855,7 +3867,7 @@ static bool ensure_offscreen_rendered(UiGpu *g, bool *out_gpu_idle) {
 
     UiPsoSet psos = { 0 };
     uint64_t pso_gen = 0uLL;
-    acquire_frame_psos(g, &psos, &pso_gen);
+    acquire_frame_psos(g, &psos, &pso_gen, &g->last_frame);
     encode_scene_pass(g, g->cmd, rtv_cpu(g, RTV_SLOT_HEADLESS), &g->last_frame, &psos);
 
     if (FAILED(ID3D12GraphicsCommandList_Close(g->cmd))) {
