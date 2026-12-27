@@ -1,10 +1,549 @@
 /// Source control: changed files, staging and commits.
 namespace sidebench
-@derive(Copy, Eq, Show) pub enum ScmAct { Commit, Refresh }
-pub struct Scm { staged_open: bool, changes_open: bool }
-pub fn Scm.new() -> Scm { Scm { staged_open: true, changes_open: true } }
-pub fn view_scm(m: App, mut f: Frame, r: ui.Rect) { let _ = f.text(r.x + 20.0, r.y, r.w, 35.0, "SOURCE CONTROL", ink(0xCCCCCC, 11.0)) }
-pub fn App.scm_act(mut m: App, a: ScmAct) { m.dirty = true }
+
+@derive(Copy, Eq, Show) pub enum ScmAct {
+    Commit,
+    Action,
+    Refresh,
+    OpenFolder,
+    ToggleConflicts,
+    ToggleStaged,
+    ToggleChanges,
+    StageAll,
+    UnstageAll,
+    DiscardAll,
+    Row { group: u8, ix: u32 },
+    OpenFile { group: u8, ix: u32 },
+    Stage(u32),
+    Unstage(u32),
+    Discard(u32),
+}
+
+/// Group tags: 0 = merge conflicts, 1 = staged changes, 2 = unstaged / untracked changes.
+const GRP_CONFLICT: u8 = 0
+const GRP_STAGED: u8 = 1
+const GRP_CHANGES: u8 = 2
+
+const SCM_HEAD_H: f32 = 35.0
+const SCM_ROW_H: f32 = 22.0
+const DBL_NS: u64 = 450_000_000
+
+pub struct Scm {
+    staged_open: bool
+    changes_open: bool
+    conflicts_open: bool
+    last_row_group: u8
+    last_row_ix: u32
+    last_click_at: u64
+}
+
+pub fn Scm.new() -> Scm {
+    Scm {
+        staged_open: true,
+        changes_open: true,
+        conflicts_open: true,
+        last_row_group: 255u8,
+        last_row_ix: 0u32,
+        last_click_at: 0u64,
+    }
+}
+
+/// Git status letter colour, matching ChangesPanel.vue and GitGraph.vue.
+pub fn git_letter_color(ch: u8) -> u32 {
+    match ch {
+        77u8 => 0xE2C08Du32, // M
+        85u8 => 0x73C991u32, // U
+        65u8 => 0x81B88Bu32, // A
+        68u8 => 0xC74E39u32, // D
+        82u8 => 0x73C991u32, // R
+        67u8 => 0xE4676Bu32, // C
+        _ => 0xCCCCCCu32,
+    }
+}
+
+fn is_conflict(f: core.ChangedFile) -> bool {
+    if f.untracked { return false }
+    f.staged == 85u8 || f.unstaged == 85u8 || (f.staged == 65u8 && f.unstaged == 65u8) || (f.staged == 68u8 && f.unstaged == 68u8)
+}
+
+fn is_staged_row(f: core.ChangedFile) -> bool { !is_conflict(f) && f.staged != 0u8 }
+fn is_change_row(f: core.ChangedFile) -> bool { !is_conflict(f) && (f.unstaged != 0u8 || f.untracked) }
+
+fn letter_byte(f: core.ChangedFile, group: u8) -> u8 {
+    if group == GRP_CONFLICT { return 67u8 } // C
+    if group == GRP_STAGED { return if f.staged != 0u8 { f.staged } else { 77u8 } }
+    if f.untracked { 85u8 } else if f.unstaged != 0u8 { f.unstaged } else { 77u8 }
+}
+
+fn letter_str(b: u8) -> str { std.text.from_scalar(b.to_u32()) }
+
+@derive(Copy, Eq) enum PrimaryAction { Commit, Publish, Sync }
+
+fn primary_action(st: core.RepoStatus) -> PrimaryAction {
+    if !st.files.is_empty() { return .Commit }
+    let named = !st.branch.is_empty() && st.branch != "(detached)"
+    if named && st.upstream is .None { return .Publish }
+    if st.ahead > 0u32 || st.behind > 0u32 { return .Sync }
+    .Commit
+}
+
+fn commit_placeholder(branch: str) -> str {
+    if !branch.is_empty() && branch != "(detached)" {
+        "Message (Ctrl+Enter to commit on \"${branch}\")"
+    } else {
+        "Message (Ctrl+Enter to commit)"
+    }
+}
+
+fn scm_icon_btn(mut f: Frame, x: f32, y: f32, glyph: u32, tip: str, act: Act, disabled: bool, show_glyph: bool) {
+    let r = ui.Rect.new(x, y, 22.0, 22.0)
+    let hot = f.spot(r, act, tip)
+    if !show_glyph { return }
+    if hot && !disabled { f.round(r, 5.0, rgb(0x5A5D5E, 0.31)) }
+    f.icon(x, y, 22.0, 22.0, glyph, 16.0, rgb(0xCCCCCC, if disabled { 0.4 } else { 1.0 }))
+}
+
+fn draw_count_pill(mut f: Frame, right: f32, y: f32, count: u64) -> f32 {
+    let txt = "${count}"
+    let ci = ink(0xF8F8F8, 11.0)
+    let pw = std.f32.max(18.0, f.width(txt, ci) + 10.0)
+    let px = right - pw
+    f.round(ui.Rect.new(px, y + 2.0, pw, 18.0), 9.0, rgb(0x616161))
+    let _ = f.text(px, y + 2.0, pw, 18.0, txt, ci.centered())
+    pw
+}
+
+/// Draw the commit field with its dynamic branch placeholder when empty.
+fn draw_commit_field(m: App, mut f: Frame, box_r: ui.Rect, placeholder: str) {
+    let d = m.fields[FieldId.Commit.ix()]
+    let look = field_look(.Commit)
+    let on = m.field_on(.Commit)
+    let empty = d.buf.line_count() == 1u32 && d.buf.line(0u32).is_empty()
+    if !empty {
+        f.field(box_r, d, .Commit, on, m.blink, look)
+        return
+    }
+    let _ = f.spot(box_r, .Field(.Commit), placeholder, .Text)
+    f.boxed(box_r, look.radius, rgb(look.bg), rgb(if on { look.focus } else { look.edge }))
+    f.clip(ui.Rect.new(box_r.x + 1.0, box_r.y + 1.0, box_r.w - 2.0, box_r.h - 2.0))
+    let top = box_r.y + (box_r.h - look.line) / 2.0
+    let _ = f.text(box_r.x + look.pad, top, box_r.w - 2.0 * look.pad, look.line, placeholder, Ink { color: rgb(look.hint), ..look.ink })
+    if on {
+        let cx = box_r.x + look.pad
+        f.caret = .Some(ui.Rect.new(cx, top, 1.0, look.line))
+        if m.blink { f.lift(); f.fill(cx, top + 1.0, 1.0, look.line - 2.0, rgb(0xFFFFFF)) }
+    }
+    f.unclip()
+}
+
+fn draw_wrapped(mut f: Frame, x: f32, y: f32, w: f32, line_h: f32, text: str, i: Ink) -> f32 {
+    let segs = Vec.new<Seg>()
+    wrap_line(f.g, text, 0u32, std.f32.max(20.0, w), i, mut segs)
+    for k in 0u64..segs.len() {
+        let s = segs[k]
+        let _ = f.text(x, y + k.to_f32() * line_h, w, line_h, text[s.a..s.b], i)
+    }
+    segs.len().to_f32() * line_h
+}
+
+pub fn view_scm(m: App, mut f: Frame, r: ui.Rect) {
+    let rix = m.repo_ix(m.space_id()) ?? m.repos.len()
+    let has_status = rix < m.repos.len() && m.repos[rix].status is .Some(_)
+    let is_repo = has_status && match m.repos[rix].status { .Some(st) => st.is_repo, .None => false }
+    let file_count = if is_repo {
+        match m.repos[rix].status { .Some(st) => st.files.len(), .None => 0u64 }
+    } else { 0u64 }
+
+    // Header (35px)
+    let _ = f.text(r.x + 20.0, r.y, r.w - 76.0, SCM_HEAD_H, "SOURCE CONTROL", ink(0xCCCCCC, 11.0))
+    let show_head = f.over(r) || m.field_on(.Commit)
+    let hy = r.y + (SCM_HEAD_H - 22.0) / 2.0
+    let commit_off = m.git_busy || !is_repo || file_count == 0u64
+    scm_icon_btn(mut f, r.x + r.w - 8.0 - 22.0, hy, IC_REFRESH, "Refresh", .Scm(.Refresh), false, show_head)
+    scm_icon_btn(mut f, r.x + r.w - 8.0 - 46.0, hy, IC_CHECK, "Commit (Ctrl+Enter)", .Scm(.Commit), commit_off, show_head)
+
+    let body = ui.Rect.new(r.x, r.y + SCM_HEAD_H, r.w, std.f32.max(0.0, r.h - SCM_HEAD_H))
+    if body.h <= 0.0 { return }
+
+    if !has_status {
+        let _ = f.text(body.x + 20.0, body.y + 8.0, body.w - 32.0, 18.0, "Loading…", ink(0x8B949E, 12.0))
+        return
+    }
+
+    let .Some(st) = m.repos[rix].status else { return }
+
+    // Not a git repository empty state
+    if !st.is_repo {
+        let ny = body.y + 8.0
+        ny += draw_wrapped(mut f, body.x + 20.0, ny, body.w - 32.0, 18.0, "Not a git repository.", ink(0xCCCCCC, 12.0)) + 4.0
+        ny += draw_wrapped(mut f, body.x + 20.0, ny, body.w - 32.0, 18.0, "The folder currently open has no git repo.", ink(0x8B949E, 12.0)) + 10.0
+        let br = ui.Rect.new(body.x + 20.0, ny, std.f32.max(40.0, body.w - 32.0), 28.0)
+        let hot = f.spot(br, .Scm(.OpenFolder), "Open Folder")
+        f.round(br, 2.0, rgb(if hot { 0x026EC1 } else { 0x0078D4 }))
+        let _ = f.text(br.x, br.y, br.w, br.h, "Open Folder", ink(0xFFFFFF, 13.0).centered())
+        return
+    }
+
+    // Collect indices per group once (no cloning of file structs).
+    let conflicts = Vec.new<u32>()
+    let staged = Vec.new<u32>()
+    let changes = Vec.new<u32>()
+    for i in 0u64..st.files.len() {
+        let file = st.files[i]
+        if is_conflict(file) { conflicts.push(i.to_u32()) }
+        else {
+            if file.staged != 0u8 { staged.push(i.to_u32()) }
+            if file.unstaged != 0u8 || file.untracked { changes.push(i.to_u32()) }
+        }
+    }
+
+    let box_w = std.f32.max(40.0, body.w - 32.0)
+    let look = field_look(.Commit)
+    let input_h = std.f32.max(28.0, std.f32.min(160.0, f.g.lines_h(m.fields[FieldId.Commit.ix()], box_w, look) + 10.0))
+    let commit_box_h = input_h + 6.0 + 28.0 + 8.0
+
+    let content_h = commit_box_h
+    if !conflicts.is_empty() {
+        content_h += SCM_ROW_H + (if m.scm.conflicts_open { conflicts.len().to_f32() * SCM_ROW_H } else { 0.0 })
+    }
+    if !staged.is_empty() {
+        content_h += SCM_ROW_H + (if m.scm.staged_open { staged.len().to_f32() * SCM_ROW_H } else { 0.0 })
+    }
+    content_h += SCM_ROW_H + (if m.scm.changes_open { changes.len().to_f32() * SCM_ROW_H } else { 0.0 })
+    if st.files.is_empty() { content_h += 52.0 }
+
+    let off = f.scroll(body, .Scm, m.scroll[ScrollId.Scm.ix()], content_h)
+    let y = body.y - off
+
+    // Commit box: auto-growing input + primary action button
+    let input_r = ui.Rect.new(body.x + 20.0, y, box_w, input_h)
+    draw_commit_field(m, mut f, input_r, commit_placeholder(st.branch))
+    y += input_h + 6.0
+
+    let act = primary_action(st)
+    let btn_r = ui.Rect.new(body.x + 20.0, y, box_w, 28.0)
+    let btn_disabled = m.git_busy || (act == .Commit && st.files.is_empty())
+    let btn_tip = match act {
+        .Publish => "Publish ${st.branch} to a remote",
+        .Sync => "Pull then push",
+        .Commit => "Commit (Ctrl+Enter)",
+    }
+    let btn_hot = f.spot(btn_r, .Scm(.Action), btn_tip)
+    let btn_bg = if btn_disabled { rgb(0x0078D4, 0.5) } else if btn_hot { rgb(0x026EC1) } else { rgb(0x0078D4) }
+    f.round(btn_r, 2.0, btn_bg)
+    let btn_ink = Ink { color: rgb(0xFFFFFF, if btn_disabled { 0.5 } else { 1.0 }), size: 13.0 }
+    let btn_glyph = match act { .Publish => IC_CLOUD_UPLOAD, .Sync => IC_SYNC, .Commit => IC_CHECK }
+    let btn_label = match act {
+        .Publish => "Publish Branch",
+        .Sync => {
+            let s = "Sync Changes"
+            let c = ""
+            if st.behind > 0u32 { c.push("${st.behind}↓") }
+            if st.ahead > 0u32 {
+                if !c.is_empty() { c.push(" ") }
+                c.push("${st.ahead}↑")
+            }
+            if !c.is_empty() { "${s} ${c}" } else { s }
+        }
+        .Commit => "Commit",
+    }
+    let total_w = 14.0 + 6.0 + f.width(btn_label, btn_ink)
+    let bx = btn_r.x + std.f32.max(6.0, (btn_r.w - total_w) / 2.0)
+    f.icon(bx, btn_r.y, 14.0, btn_r.h, btn_glyph, 14.0, btn_ink.color)
+    let _ = f.text(bx + 20.0, btn_r.y, btn_r.w - (bx + 20.0 - btn_r.x) - 4.0, btn_r.h, btn_label, btn_ink)
+    y += 28.0 + 8.0
+
+    let active_path = m.active_path()
+    let active_mode = m.active_mode()
+    let vis_top = body.y
+    let vis_bot = body.y + body.h
+
+    // Merge Conflicts group (only when conflicts exist)
+    if !conflicts.is_empty() {
+        y = view_scm_group(m, mut f, body, y, vis_top, vis_bot, GRP_CONFLICT, "MERGE CHANGES", m.scm.conflicts_open, .Scm(.ToggleConflicts), st.files, conflicts, active_path, active_mode)
+    }
+
+    // Staged Changes group (only when staged files exist)
+    if !staged.is_empty() {
+        y = view_scm_group(m, mut f, body, y, vis_top, vis_bot, GRP_STAGED, "STAGED CHANGES", m.scm.staged_open, .Scm(.ToggleStaged), st.files, staged, active_path, active_mode)
+    }
+
+    // Changes group (always shown in a git repo)
+    y = view_scm_group(m, mut f, body, y, vis_top, vis_bot, GRP_CHANGES, "CHANGES", m.scm.changes_open, .Scm(.ToggleChanges), st.files, changes, active_path, active_mode)
+
+    if st.files.is_empty() {
+        let _ = draw_wrapped(mut f, body.x + 20.0, y + 8.0, body.w - 32.0, 18.0, "No changes. The working tree matches HEAD.", ink(0x8B949E, 12.0))
+    }
+
+    f.unclip()
+}
+
+fn view_scm_group(
+    m: App,
+    mut f: Frame,
+    body: ui.Rect,
+    y0: f32,
+    vis_top: f32,
+    vis_bot: f32,
+    group: u8,
+    title: str,
+    open: bool,
+    toggle_act: Act,
+    files: Vec<core.ChangedFile>,
+    indices: Vec<u32>,
+    active_path: str,
+    active_mode: Option<Mode>,
+) -> f32 {
+    let y = y0
+    if y + SCM_ROW_H > vis_top && y < vis_bot {
+        let hr = ui.Rect.new(body.x, y, body.w, SCM_ROW_H)
+        let hot = f.spot(hr, toggle_act, title)
+        let hover_row = f.over(hr)
+        if hover_row { f.fill(hr.x, hr.y, hr.w, hr.h, rgb(0x2A2D2E)) }
+        let _ = hot
+        f.icon(body.x + 4.0, y, 16.0, SCM_ROW_H, if open { IC_DOWN } else { IC_RIGHT }, 16.0, rgb(0xCCCCCC))
+        let right = body.x + body.w - 12.0
+        let pw = draw_count_pill(mut f, right, y, indices.len())
+        right -= pw + 4.0
+        if group == GRP_STAGED && !indices.is_empty() {
+            right -= 22.0
+            scm_icon_btn(mut f, right, y, IC_REMOVE, "Unstage All Changes", .Scm(.UnstageAll), m.git_busy, hover_row)
+            right -= 2.0
+        } else if group == GRP_CHANGES && !indices.is_empty() {
+            right -= 22.0
+            scm_icon_btn(mut f, right, y, IC_ADD, "Stage All Changes", .Scm(.StageAll), m.git_busy, hover_row)
+            right -= 24.0
+            scm_icon_btn(mut f, right, y, IC_DISCARD, "Discard All Changes", .Scm(.DiscardAll), m.git_busy, hover_row)
+            right -= 2.0
+        }
+        let lx = body.x + 22.0
+        let _ = f.text(lx, y, std.f32.max(0.0, right - lx), SCM_ROW_H, title, ink(0xCCCCCC, 11.0, .Semi))
+    }
+    y += SCM_ROW_H
+
+    if !open { return y }
+
+    // Skip rows above the viewport.
+    let first = if vis_top > y { std.f32.floor((vis_top - y) / SCM_ROW_H).to_u64() } else { 0u64 }
+    let count = indices.len()
+    for pos in first..count {
+        let ry = y + pos.to_f32() * SCM_ROW_H
+        if ry >= vis_bot { break }
+        let idx = indices[pos]
+        let file = files[idx.to_u64()]
+        let lb = letter_byte(file, group)
+        let ls = letter_str(lb)
+        let col = git_letter_color(lb)
+        let is_active = active_path == file.path && match active_mode {
+            .Some(.Staged) => group == GRP_STAGED,
+            .Some(.Diff) => group != GRP_STAGED,
+            _ => false,
+        }
+        let tip = if group == GRP_CONFLICT {
+            "${file.path} • Conflict"
+        } else if group == GRP_CHANGES && file.untracked {
+            "${file.path} • Untracked"
+        } else {
+            "${file.path} • ${ls}"
+        }
+        let rr = ui.Rect.new(body.x, ry, body.w, SCM_ROW_H)
+        let _ = f.spot(rr, .Scm(.Row { group, ix: idx }), tip)
+        let hover_row = f.over(rr)
+        if is_active { f.fill(rr.x, rr.y, rr.w, rr.h, rgb(0x37373D)) }
+        else if hover_row { f.fill(rr.x, rr.y, rr.w, rr.h, rgb(0x2A2D2E)) }
+
+        f.icon(body.x + 22.0, ry, 16.0, SCM_ROW_H, IC_FILE, 14.0, rgb(file_accent(file.path)))
+
+        // Right-aligned letter + hover action buttons
+        let right = body.x + body.w - 12.0
+        let _ = f.text(right - 14.0, ry, 14.0, SCM_ROW_H, ls, ink(col, 12.0).centered())
+        right -= 20.0
+        let show_acts = hover_row || is_active
+        let deleted = if group == GRP_STAGED { file.staged == 68u8 } else { file.unstaged == 68u8 }
+        if group == GRP_STAGED {
+            right -= 22.0
+            scm_icon_btn(mut f, right, ry, IC_REMOVE, "Unstage Changes", .Scm(.Unstage(idx)), m.git_busy, show_acts)
+            if !deleted {
+                right -= 24.0
+                scm_icon_btn(mut f, right, ry, IC_GO_TO_FILE, "Open File", .Scm(.OpenFile { group, ix: idx }), false, show_acts)
+            }
+        } else if group == GRP_CONFLICT {
+            right -= 22.0
+            scm_icon_btn(mut f, right, ry, IC_ADD, "Stage Changes", .Scm(.Stage(idx)), m.git_busy, show_acts)
+            right -= 24.0
+            scm_icon_btn(mut f, right, ry, IC_GO_TO_FILE, "Open File", .Scm(.OpenFile { group, ix: idx }), false, show_acts)
+        } else {
+            right -= 22.0
+            scm_icon_btn(mut f, right, ry, IC_ADD, "Stage Changes", .Scm(.Stage(idx)), m.git_busy, show_acts)
+            right -= 24.0
+            scm_icon_btn(mut f, right, ry, IC_DISCARD, "Discard Changes", .Scm(.Discard(idx)), m.git_busy, show_acts)
+            if !deleted {
+                right -= 24.0
+                scm_icon_btn(mut f, right, ry, IC_GO_TO_FILE, "Open File", .Scm(.OpenFile { group, ix: idx }), false, show_acts)
+            }
+        }
+
+        let label_end = if show_acts { right - 4.0 } else { body.x + body.w - 32.0 }
+        let lx = body.x + 44.0
+        let avail = std.f32.max(0.0, label_end - lx)
+        let clean_path = if file.path.ends_with("/") && file.path.len() > 1u64 { file.path[0u64..file.path.len() - 1u64].clone() } else { file.path.clone() }
+        let name = base_name(clean_path)
+        let dir = dir_name(clean_path)
+        let ni = ink(col, 13.0)
+        let nw = f.text(lx, ry, avail, SCM_ROW_H, name, ni)
+        if deleted && nw > 0.0 {
+            f.fill(lx, ry + SCM_ROW_H / 2.0, std.f32.min(nw, avail), 1.0, rgb(col))
+        }
+        if !dir.is_empty() && avail > nw + 10.0 {
+            let _ = f.text(lx + nw + 6.0, ry, avail - nw - 6.0, SCM_ROW_H, dir, Ink { color: rgb(0xCCCCCC, 0.7), size: 12.0 })
+        }
+    }
+
+    y + count.to_f32() * SCM_ROW_H
+}
+
+pub fn App.scm_act(mut m: App, a: ScmAct) {
+    m.dirty = true
+    match a {
+        .Commit => m.commit(),
+        .Action => m.scm_primary(),
+        .Refresh => m.refresh_here(),
+        .OpenFolder => m.out.push(.PickFolder),
+        .ToggleConflicts => m.scm.conflicts_open = !m.scm.conflicts_open,
+        .ToggleStaged => m.scm.staged_open = !m.scm.staged_open,
+        .ToggleChanges => m.scm.changes_open = !m.scm.changes_open,
+        .StageAll => m.git(.Stage { rel: "" }, "Staged all changes"),
+        .UnstageAll => m.unstage_all(),
+        .DiscardAll => m.confirm_discard_all(),
+        .Row { group, ix } => m.scm_open_row(group, ix),
+        .OpenFile { ix, .. } => {
+            if m.scm_file(ix) is .Some(f) { m.open_tab(f.path, .File, true, 0u32) }
+        }
+        .Stage(ix) => {
+            if m.scm_file(ix) is .Some(f) { m.git(.Stage { rel: f.path.clone() }, "Staged ${f.path}") }
+        }
+        .Unstage(ix) => {
+            if m.scm_file(ix) is .Some(f) {
+                let paths = Vec.new<str>()
+                paths.push(f.path.clone())
+                m.git(.Unstage { paths: move paths }, "Unstaged ${f.path}")
+            }
+        }
+        .Discard(ix) => {
+            if m.scm_file(ix) is .Some(f) { m.confirm_discard(f) }
+        }
+    }
+}
+
+fn App.scm_file(m: App, ix: u32) -> Option<core.ChangedFile> {
+    let rix = m.repo_ix(m.space_id()) ?? return .None
+    let .Some(st) = m.repos[rix].status else { return .None }
+    let i = ix.to_u64()
+    if i >= st.files.len() { return .None }
+    .Some(st.files[i].clone())
+}
+
+fn App.scm_open_row(mut m: App, group: u8, ix: u32) {
+    let .Some(f) = m.scm_file(ix) else { return }
+    let same = m.scm.last_row_group == group && m.scm.last_row_ix == ix && m.scm.last_click_at != 0u64 && m.now < m.scm.last_click_at + DBL_NS
+    if same {
+        m.scm.last_click_at = 0u64
+        m.scm.last_row_group = 255u8
+    } else {
+        m.scm.last_click_at = if m.now == 0u64 { 1u64 } else { m.now }
+        m.scm.last_row_group = group
+        m.scm.last_row_ix = ix
+    }
+    let mode = if group == GRP_STAGED { Mode.Staged } else { Mode.Diff }
+    m.open_tab(f.path, mode, same, 0u32)
+}
+
+fn App.scm_primary(mut m: App) {
+    let rix = m.repo_ix(m.space_id()) ?? return
+    let .Some(st) = m.repos[rix].status else { return }
+    if !st.is_repo { return }
+    match primary_action(st) {
+        .Commit => m.commit(),
+        .Publish => m.git(.Sync { op: .Publish }, "Branch published"),
+        .Sync => m.git(.Sync { op: .Sync }, "Synced"),
+    }
+}
+
+fn App.unstage_all(mut m: App) {
+    let rix = m.repo_ix(m.space_id()) ?? return
+    let .Some(st) = m.repos[rix].status else { return }
+    let paths = Vec.new<str>()
+    for f in st.files {
+        if is_staged_row(f) { paths.push(f.path.clone()) }
+    }
+    if paths.is_empty() { return }
+    let n = paths.len()
+    m.git(.Unstage { paths: move paths }, "Unstaged ${n} file(s)")
+}
+
+fn App.confirm_discard(mut m: App, f: core.ChangedFile) {
+    let name = base_name(f.path)
+    let text = if f.untracked {
+        "Are you sure you want to DELETE ${name}?\n\nThis is IRREVERSIBLE! This file will be FOREVER LOST if you proceed."
+    } else {
+        "Are you sure you want to discard changes in ${name}?"
+    }
+    let yes = if f.untracked { "Delete File" } else { "Discard File" }
+    let list = Vec.new<(str, bool)>()
+    list.push((f.path.clone(), f.untracked))
+    m.ask("Source Control", text, yes, .Discard { files: move list, note: "Discarded ${f.path}" })
+}
+
+fn App.confirm_discard_all(mut m: App) {
+    let rix = m.repo_ix(m.space_id()) ?? return
+    let .Some(st) = m.repos[rix].status else { return }
+    let list = Vec.new<(str, bool)>()
+    let untracked = 0u64
+    for f in st.files {
+        if is_change_row(f) {
+            if f.untracked { untracked += 1u64 }
+            list.push((f.path.clone(), f.untracked))
+        }
+    }
+    if list.is_empty() { return }
+    let n = list.len()
+    let extra = if untracked > 0u64 { "\n\n${untracked} untracked file(s) will be DELETED." } else { "" }
+    let text = "Are you sure you want to discard ALL changes in ${n} file(s)?${extra}\n\nThis is IRREVERSIBLE!"
+    m.ask("Source Control", text, "Discard All", .Discard { files: move list, note: "Discarded ${n} file(s)" })
+}
+
 /// Ctrl+Enter or the button.
-pub fn App.commit(mut m: App) { m.dirty = true }
-pub fn App.commit_now(mut m: App, message: str) { m.dirty = true }
+pub fn App.commit(mut m: App) {
+    if m.git_busy { return }
+    let rix = m.repo_ix(m.space_id()) ?? return
+    let .Some(st) = m.repos[rix].status else { return }
+    if !st.is_repo || st.files.is_empty() { return }
+    let msg = m.fields[FieldId.Commit.ix()].text().trim().clone()
+    if msg.is_empty() {
+        m.focus_on(.Field(.Commit))
+        return
+    }
+    let has_staged = false
+    for f in st.files {
+        if f.staged != 0u8 { has_staged = true; break }
+    }
+    if !has_staged {
+        m.ask(
+            "Source Control",
+            "There are no staged changes to commit.\n\nWould you like to stage all your changes and commit them directly?",
+            "Yes",
+            .CommitAll { message: msg },
+        )
+        return
+    }
+    m.commit_now(msg)
+}
+
+pub fn App.commit_now(mut m: App, message: str) {
+    if m.git_busy { return }
+    let msg = message.trim().clone()
+    if msg.is_empty() { return }
+    m.git_busy = true
+    m.dirty = true
+    m.job(.Git { note: "Committed", clear_commit: true }, .Commit { message: msg, stage_all_if_none: true })
+}

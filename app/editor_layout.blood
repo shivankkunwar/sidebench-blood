@@ -1,0 +1,627 @@
+/// Works out what the editor shows: rows, wrapping, visible lines, colours, matches and the map.
+/// Runs once before each frame, so drawing only reads.
+namespace sidebench
+
+const LINE_PT: f32 = 19.0
+const FOLD_PT: f32 = 25.0
+const CODE_SIZE: f32 = 12.5
+const EDGE: f32 = 8.0
+const TAB: u32 = 4
+const MAP_W: f32 = 90.0
+const RULER_W: f32 = 26.0
+const GAP_W: f32 = 20.0
+
+@derive(Copy, Eq) pub enum What { Text, Fold { count: u32 }, Hole }
+
+/// One line on screen. A wrapped line makes several; `head` is the first of them.
+@derive(Copy) pub struct Vis {
+    y: f32
+    h: f32
+    /// 0 = right or only pane, 1 = left pane.
+    pane: u8
+    /// The text comes from the original side.
+    left: bool
+    line: u32
+    a: u32
+    b: u32
+    head: bool
+    changed: bool
+    what: What
+    s0: u32
+    s1: u32
+    /// Code can be folded here: 0 no, 1 open, 2 folded.
+    fold: u8
+}
+/// A piece of the minimap.
+@derive(Copy) pub struct Dash { line: u32, col: u8, len: u8, tone: code.Tone }
+
+/// Where things are inside the code area.
+@derive(Copy) pub struct Geo {
+    r: ui.Rect
+    /// Left pane; no width when there is one pane.
+    a: ui.Rect
+    b: ui.Rect
+    map: ui.Rect
+    gutter_a: f32
+    gutter_b: f32
+    cell: f32
+    wrap: u32
+}
+
+/// Width of `s[from..to]` in cells, tabs at every fourth.
+fn cells(s: str, from: u64, to: u64) -> f32 {
+    let n = 0u32
+    let i = from
+    let end = std.num.min(to, s.len())
+    while i < end {
+        let b = s.byte(i)
+        if b == 9u8 { n += TAB - n % TAB; i += 1u64 }
+        else if b < 128u8 { n += 1u32; i += 1u64 }
+        else {
+            let j = i + 1u64
+            while j < end && s.byte(j) >= 128u8 { j += 1u64 }
+            n += s[i..j].str_width().to_u32()
+            i = j
+        }
+    }
+    n.to_f32()
+}
+
+/// The character whose left edge is nearest to `x` cells.
+fn byte_at(s: str, from: u64, to: u64, x: f32) -> u32 {
+    let n: f32 = 0.0
+    let i = from
+    let end = std.num.min(to, s.len())
+    while i < end {
+        let b = s.byte(i)
+        let j = i + 1u64
+        while j < end && (s.byte(j) & 0xC0u8) == 0x80u8 { j += 1u64 }
+        let w = if b == 9u8 { (TAB - n.to_u32() % TAB).to_f32() } else if b < 128u8 { 1.0 } else { s[i..j].str_width().to_f32() }
+        if x < n + w / 2.0 { break }
+        n += w
+        i = j
+    }
+    i.to_u32()
+}
+
+/// Where a wrapped line breaks, after spaces when possible. Starts of all parts but the first.
+fn breaks(s: str, room: u32, mut out: Vec<u32>) {
+    out.clear()
+    if s.len() <= room.to_u64() { return }
+    let from = 0u64
+    let space = 0u64
+    let n = 0u32
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let j = i + 1u64
+        while j < s.len() && (s.byte(j) & 0xC0u8) == 0x80u8 { j += 1u64 }
+        let w = if b == 9u8 { TAB - n % TAB } else if b < 128u8 { 1u32 } else { s[i..j].str_width().to_u32() }
+        if n + w > room && i > from {
+            from = if space > from { space } else { i }
+            out.push(from.to_u32())
+            n = cells(s, from, i).to_u32()
+        }
+        n += w
+        i = j
+        if b == 32u8 { space = i }
+    }
+}
+
+fn digits(n: u32) -> u32 { let d = 1u32; let k = n; while k >= 10u32 { k = k / 10u32; d += 1u32 }; d }
+
+fn gutter_w(lines: u32, cell: f32, two: bool) -> f32 { snap(std.f32.max(20.0, digits(lines).to_f32() * cell + 8.0) + (if two { 30.0 } else { 15.0 })) }
+
+fn App.geo(m: App, e: Ed) -> Geo {
+    let r = m.code_area()
+    let cell = m.font.m.cell_w
+    let map_w = if !m.ed_view.minimap { 0.0 } else if e.two { RULER_W } else { MAP_W }
+    let map = ui.Rect.new(r.x + r.w - map_w, r.y, map_w, r.h)
+    // Bar of changes, numbers, fold mark, sign.
+    let ga = gutter_w(e.left.line_count(), cell, e.two)
+    let gb = gutter_w(e.right.line_count(), cell, e.two)
+    let split = e.two && !m.ed_view.inline
+    let gap = if split && !e.readonly { GAP_W } else { 0.0 }
+    let w = if split { snap((r.w - map_w - gap) / 2.0) } else { r.w - map_w }
+    let b = ui.Rect.new(r.x + r.w - map_w - w, r.y, w, r.h)
+    let a = ui.Rect.new(r.x, r.y, if split { w } else { 0.0 }, r.h)
+    let room = std.f32.floor((w - std.f32.max(ga, gb) - 14.0) / cell)
+    Geo { r, a, b, map, gutter_a: ga, gutter_b: gb, cell, wrap: if e.prose { std.f32.max(10.0, room).to_u32() } else { 0u32 } }
+}
+
+fn Ed.source(e: Ed, v: Vis) -> view str { if v.left { e.left.line(v.line) } else { e.right.line(v.line) } }
+fn Ed.holds(e: Ed, i: u64, p: code.Pos) -> bool {
+    let v = e.vis[i]
+    if v.left != e.on_left || !(v.what is .Text) || v.line != p.line || p.col < v.a { return false }
+    let last = i + 1u64 >= e.vis.len() || e.vis[i + 1u64].line != v.line || e.vis[i + 1u64].pane != v.pane || e.vis[i + 1u64].head
+    p.col < v.b || (last && p.col == v.b)
+}
+pub fn Ed.height(e: Ed) -> f32 { if e.tops.is_empty() { 0.0 } else { e.tops[e.tops.len() - 1u64] + EDGE } }
+
+pub fn App.page_lines(m: App) -> u32 { std.f32.max(1.0, m.code_area().h / LINE_PT - 1.0).to_u32() }
+
+/// Tell the colours and folds about an edit.
+fn Ed.take_edits(mut e: Ed) {
+    if e.left.take_change() is .Some((first, old, new)) { e.tone_l.changed(first, old, new) }
+    if e.right.take_change() is .Some((first, old, new)) {
+        e.tone_r.changed(first, old, new)
+        if old != new {
+            let i = 0u64
+            while i < e.folds.len() {
+                let (a, b) = e.folds[i]
+                if a >= first + old { e.folds[i] = (a + new - old, b + new - old); i += 1u64 }
+                else if b < first { i += 1u64 }
+                else { let _ = e.folds.try_remove(i) }
+            }
+            for k in 0u64..e.opened.len() { if e.opened[k] >= first + old { e.opened[k] = e.opened[k] + new - old } }
+        }
+    }
+}
+
+/// Make the rows again when the text, the settings or the width changed.
+fn Ed.build(mut e: Ed, g: Geo, v: EdView) {
+    e.take_edits()
+    let want = Built { r: e.right.rev(), l: e.left.rev(), inline: v.inline, collapse: v.collapse, cells: g.wrap, folds: e.folds_gen }
+    if e.built == .Some(want) { return }
+    let same_text = match e.built { .Some(b) => b.r == want.r && b.l == want.l, .None => false }
+    if e.two && !same_text { e.diff = code.Diff.compute(e.left, e.right) }
+    e.built = .Some(want)
+    e.gen += 1u32
+    e.rows.clear()
+    if !e.two {
+        let line = 0u32
+        while line < e.right.line_count() {
+            e.rows.push(.OnlyB { b: line })
+            for f in e.folds { if f.0 == line { line = f.1 } }
+            line += 1u32
+        }
+    } else if v.inline { code.inline_rows(e.diff, e.left.line_count(), e.right.line_count(), v.collapse, e.opened.view_of(), mut e.rows) }
+    else { code.split_rows(e.diff, e.left.line_count(), e.right.line_count(), v.collapse, e.opened.view_of(), mut e.rows) }
+    if e.two && !e.folds.is_empty() {
+        let kept = Vec.new<code.Row>()
+        for r in e.rows {
+            let line = match r { .Pair { b, .. } | .OnlyB { b } => b, _ => std.u32.MAX }
+            let hide = false
+            if line != std.u32.MAX { for f in e.folds { if line > f.0 && line <= f.1 { hide = true } } }
+            if !hide { kept.push(r) }
+        }
+        e.rows = move kept
+    }
+    e.tops.clear()
+    let y = EDGE
+    let cut = Vec.new<u32>()
+    for r in e.rows {
+        e.tops.push(y)
+        if r is .Fold { .. } { y += FOLD_PT; continue }
+        let n = 1u64
+        if g.wrap > 0u32 {
+            if r is .Pair { b, .. } | .OnlyB { b } { breaks(e.right.line(b), g.wrap, mut cut); n = std.num.max(n, cut.len() + 1u64) }
+            if (r is .OnlyA { .. }) || !v.inline { if r is .Pair { a, .. } | .OnlyA { a } { breaks(e.left.line(a), g.wrap, mut cut); n = std.num.max(n, cut.len() + 1u64) } }
+        }
+        y += LINE_PT * n.to_f32()
+    }
+    e.tops.push(y)
+}
+
+/// The row that shows a line, or the nearest one before it.
+fn Ed.row_of(e: Ed, left: bool, line: u32) -> u64 {
+    let best = 0u64
+    for i in 0u64..e.rows.len() {
+        let at = match e.rows[i] {
+            .Pair { a, b, .. } => if left { a } else { b },
+            .OnlyA { a } => if left { a } else { std.u32.MAX },
+            .OnlyB { b } => if left { std.u32.MAX } else { b },
+            .Fold { a0, b0, .. } => if left { a0 } else { b0 },
+        }
+        if at == std.u32.MAX { continue }
+        if at > line { break }
+        best = i
+        if at == line { break }
+    }
+    best
+}
+
+fn Ed.row_at(e: Ed, y: f32) -> u64 {
+    let lo = 0u64
+    let hi = e.rows.len()
+    while lo + 1u64 < hi { let mid = (lo + hi) / 2u64; if e.tops[mid] <= y { lo = mid } else { hi = mid } }
+    lo
+}
+
+/// Scroll position that shows the caret.
+fn Ed.reveal_y(e: Ed, at: f32, h: f32) -> f32 {
+    let head = if e.on_left { e.left.main().head } else { e.right.main().head }
+    let row = e.row_of(e.on_left, head.line)
+    if row >= e.rows.len() { return at }
+    let y = e.tops[row]
+    let tall = e.tops[row + 1u64] - y
+    // Inside a long wrapped line, follow the caret itself.
+    if tall > LINE_PT { for i in 0u64..e.vis.len() { if e.holds(i, head) { y = e.vis[i].y; tall = LINE_PT; break } } }
+    if e.reveal == 2u8 { return std.f32.max(0.0, y - (h - LINE_PT) / 2.0) }
+    if y < at + 5.0 { return std.f32.max(0.0, y - 5.0) }
+    if y + std.f32.min(tall, h) > at + h - 5.0 { return y + std.f32.min(tall, h) - h + 5.0 }
+    at
+}
+
+/// Get the visible editor ready to draw.
+pub fn App.prepare_editor(mut m: App) {
+    if !m.reviewing() { return }
+    let uid = m.active_tab() ?? return
+    let .Some(e) = m.take_ed() else { return }
+    if m.ed_view.shown != uid {
+        m.ed_view.shown = uid
+        m.scroll[ScrollId.EdY.ix()] = e.keep.0
+        m.scroll[ScrollId.EdX.ix()] = e.keep.1
+        m.scroll[ScrollId.EdXLeft.ix()] = e.keep.2
+    }
+    let g = m.geo(e)
+    e.build(g, m.ed_view)
+    let y = m.scroll[ScrollId.EdY.ix()]
+    if e.reveal != 0u8 {
+        y = e.reveal_y(y, g.r.h)
+        let head = if e.on_left { e.left.main().head } else { e.right.main().head }
+        let id = if e.on_left { ScrollId.EdXLeft } else { ScrollId.EdX }
+        let room = if e.on_left { g.a.w - g.gutter_a } else { g.b.w - g.gutter_b }
+        let x = if g.wrap > 0u32 { 0.0 } else { cells(if e.on_left { e.left.line(head.line) } else { e.right.line(head.line) }, 0u64, head.col.to_u64()) * g.cell }
+        let at = m.scroll[id.ix()]
+        if x < at { at = std.f32.max(0.0, x - 40.0) }
+        if x > at + room - 30.0 { at = x - room + 60.0 }
+        m.scroll[id.ix()] = at
+        e.wide = std.f32.max(e.wide, if e.on_left { 0.0 } else { x + 30.0 })
+        e.reveal = 0u8
+    }
+    y = std.f32.max(0.0, std.f32.min(y, e.height() - g.r.h))
+    m.scroll[ScrollId.EdY.ix()] = y
+    e.see(g, y, m.ed_view.inline)
+    e.wide_scroll(g)
+    let x = std.f32.min(m.scroll[ScrollId.EdX.ix()], std.f32.max(0.0, e.wide - (g.b.w - g.gutter_b)))
+    let xl = std.f32.min(m.scroll[ScrollId.EdXLeft.ix()], std.f32.max(0.0, e.wide_left - (g.a.w - g.gutter_a)))
+    m.scroll[ScrollId.EdX.ix()] = x
+    m.scroll[ScrollId.EdXLeft.ix()] = xl
+    e.keep = (y, x, xl)
+    let q = if m.ed_view.finding { m.query() } else { code.Query { text: "" } }
+    e.look(q, g)
+    if m.ed_view.finding { m.count_hits(uid, e, q) }
+    if m.ed_view.minimap && !e.two { e.draw_map(y, g) }
+    m.put_ed(move e)
+}
+
+/// List the visible lines with their colours.
+fn Ed.see(mut e: Ed, g: Geo, y: f32, inline: bool) {
+    e.vis.clear()
+    e.spans.clear()
+    let row = e.row_at(y)
+    let own = Vec.new<code.Span>()
+    let cut = Vec.new<u32>()
+    while row < e.rows.len() && e.tops[row] < y + g.r.h {
+        let top = e.tops[row]
+        let h = e.tops[row + 1u64] - top
+        match e.rows[row] {
+            .Fold { a0, b0, count } => {
+                e.vis.push(Vis { y: top, h, pane: 0u8, left: false, line: b0, a: 0u32, b: 0u32, head: true, changed: false, what: .Fold { count }, s0: 0u32, s1: 0u32, fold: 0u8 })
+                if g.a.w > 0.0 { e.vis.push(Vis { y: top, h, pane: 1u8, left: false, line: b0, a: a0, b: 0u32, head: true, changed: false, what: .Fold { count }, s0: 0u32, s1: 0u32, fold: 0u8 }) }
+            }
+            .Pair { a, b, changed } => {
+                e.see_line(false, 0u8, b, top, changed, g, mut own, mut cut)
+                if !inline { e.see_line(true, 1u8, a, top, changed, g, mut own, mut cut) }
+            }
+            .OnlyA { a } => {
+                e.see_line(true, if inline { 0u8 } else { 1u8 }, a, top, true, g, mut own, mut cut)
+                if !inline { e.hole(0u8, top, h) }
+            }
+            .OnlyB { b } => {
+                e.see_line(false, 0u8, b, top, e.two, g, mut own, mut cut)
+                if e.two && !inline { e.hole(1u8, top, h) }
+            }
+        }
+        row += 1u64
+    }
+}
+
+fn Ed.hole(mut e: Ed, pane: u8, y: f32, h: f32) {
+    // Holes that touch become one.
+    for back in 1u64..std.num.min(4u64, e.vis.len() + 1u64) {
+        let i = e.vis.len() - back
+        if e.vis[i].pane == pane { if e.vis[i].what is .Hole && e.vis[i].y + e.vis[i].h == y { e.vis[i].h = e.vis[i].h + h; return }; break }
+    }
+    e.vis.push(Vis { y, h, pane, left: pane == 1u8, line: 0u32, a: 0u32, b: 0u32, head: false, changed: false, what: .Hole, s0: 0u32, s1: 0u32, fold: 0u8 })
+}
+
+fn Ed.see_line(mut e: Ed, left: bool, pane: u8, line: u32, top: f32, changed: bool, g: Geo, mut own: Vec<code.Span>, mut cut: Vec<u32>) {
+    own.clear()
+    if left { e.tone_l.line(e.left, line, mut own) } else { e.tone_r.line(e.right, line, mut own) }
+    let s0 = e.spans.len().to_u32()
+    for s in own { e.spans.push(s) }
+    let s1 = e.spans.len().to_u32()
+    let len = if left { e.left.line(line).len().to_u32() } else { e.right.line(line).len().to_u32() }
+    cut.clear()
+    if g.wrap > 0u32 { breaks(if left { e.left.line(line) } else { e.right.line(line) }, g.wrap, mut cut) }
+    else {
+        let w = cells(if left { e.left.line(line) } else { e.right.line(line) }, 0u64, len.to_u64()) * g.cell + 30.0
+        if pane == 1u8 { e.wide_left = std.f32.max(e.wide_left, w) } else { e.wide = std.f32.max(e.wide, w) }
+    }
+    let fold = if left { 0u8 } else if e.is_folded(line) { 2u8 } else if code.fold_range(e.right, line) is .Some(_) { 1u8 } else { 0u8 }
+    let a = 0u32
+    for i in 0u64..cut.len() + 1u64 {
+        let b = if i < cut.len() { cut[i] } else { len }
+        e.vis.push(Vis { y: top + i.to_f32() * LINE_PT, h: LINE_PT, pane, left, line, a, b, head: i == 0u64, changed, what: .Text, s0, s1, fold: if i == 0u64 { fold } else { 0u8 } })
+        a = b
+    }
+}
+
+fn Ed.wide_scroll(mut e: Ed, g: Geo) { if g.wrap > 0u32 { e.wide = 0.0; e.wide_left = 0.0 } }
+
+/// Brackets, matches and changed words among the visible lines.
+fn Ed.look(mut e: Ed, q: code.Query, g: Geo) {
+    let first = std.u32.MAX
+    let last = 0u32
+    let first_l = std.u32.MAX
+    let last_l = 0u32
+    for v in e.vis {
+        if !(v.what is .Text) { continue }
+        if v.left { first_l = std.num.min(first_l, v.line); last_l = std.num.max(last_l, v.line) } else { first = std.num.min(first, v.line); last = std.num.max(last, v.line) }
+    }
+    e.hits.clear()
+    e.same.clear()
+    e.pair = .None
+    if first <= last {
+        if !q.text.is_empty() { code.find_in_lines(e.right, q, first, last, mut e.hits) }
+        let s = e.right.main()
+        if s.is_empty() { e.pair = code.matching_brackets(e.right) }
+        else if s.lo().line == s.hi().line && q.text.is_empty() {
+            let t = e.right.selected_text()
+            if e.right.sels().len == 1u64 && !t.trim().is_empty() && t.len() < 200u64 { code.find_in_lines(e.right, code.Query { text: t, case_sensitive: true }, first, last, mut e.same) }
+        }
+    }
+    if !e.two { return }
+    let lo = std.u64.MAX
+    let hi = 0u64
+    for i in 0u64..e.diff.chunks.len() {
+        let c = e.diff.chunks[i]
+        if (c.b0 <= last && c.b1 >= first && first <= last) || (c.a0 <= last_l && c.a1 >= first_l && first_l <= last_l) { lo = std.num.min(lo, i); hi = i }
+    }
+    if e.marks_for == (e.gen, lo, hi) { return }
+    e.marks_for = (e.gen, lo, hi)
+    let ma = Vec.new<code.TextRange>()
+    let mb = Vec.new<code.TextRange>()
+    if lo != std.u64.MAX { for i in lo..hi + 1u64 { code.changed_text(e.left, e.right, e.diff.chunks[i], mut ma, mut mb) } }
+    e.marks_l = move ma
+    e.marks_r = move mb
+}
+
+/// First line and offset of the minimap for a scroll position.
+fn Ed.map_window(e: Ed, y: f32, g: Geo) -> f32 {
+    let all = e.right.line_count().to_f32() * 2.0
+    let max = std.f32.max(0.0, e.height() - g.r.h)
+    if all > g.r.h && max > 0.0 { y / max * (all - g.r.h) } else { 0.0 }
+}
+
+/// Turn the lines of the minimap into coloured dashes. Kept until the text or the window changes.
+fn Ed.draw_map(mut e: Ed, y: f32, g: Geo) {
+    let from = e.map_window(y, g)
+    let first = (from / 2.0).to_u32()
+    let last = std.num.min(e.right.line_count(), first + (g.r.h / 2.0).to_u32() + 2u32)
+    if e.map_for == (e.gen, first, last) { return }
+    e.map_for = (e.gen, first, last)
+    e.map.clear()
+    let own = Vec.new<code.Span>()
+    for n in first..last {
+        own.clear()
+        e.tone_r.line(e.right, n, mut own)
+        let t = e.right.line(n)
+        let col = 0u32
+        let k = 0u64
+        let i = 0u64
+        let start = 0u32
+        let open = false
+        let tone = code.Tone.Plain
+        while i < t.len() && col < 84u32 {
+            let c = t.byte(i)
+            while k < own.len() && own[k].end.to_u64() <= i { k += 1u64 }
+            let now = if k < own.len() && own[k].start.to_u64() <= i { own[k].tone } else { code.Tone.Plain }
+            let blank = c == 32u8 || c == 9u8
+            if open && (blank || now != tone) { e.map.push(Dash { line: n, col: start.to_u8(), len: (col - start).to_u8(), tone }); open = false }
+            if !blank && !open { open = true; start = col; tone = now }
+            col += if c == 9u8 { TAB - col % TAB } else if (c & 0xC0u8) == 0x80u8 { 0u32 } else { 1u32 }
+            i += 1u64
+        }
+        if open && col > start { e.map.push(Dash { line: n, col: start.to_u8(), len: std.num.min(col - start, 84u32).to_u8(), tone }) }
+    }
+}
+
+// ---- the pointer ----
+
+/// The text position under a point of the window.
+fn App.spot_in(m: App, e: Ed, g: Geo, left: bool, x: f32, y: f32) -> (code.Pos, f32) {
+    let pane = if left && !m.ed_view.inline { 1u8 } else { 0u8 }
+    let at = y - g.r.y + m.scroll[ScrollId.EdY.ix()]
+    let best = e.vis.len()
+    for i in 0u64..e.vis.len() {
+        let v = e.vis[i]
+        if v.pane != pane || !(v.what is .Text) || (v.left && pane == 0u8) { continue }
+        if best == e.vis.len() || v.y <= at { best = i }
+        if v.y > at { break }
+    }
+    if best == e.vis.len() { return (code.Pos { line: 0u32, col: 0u32 }, 0.0) }
+    let v = e.vis[best]
+    let x0 = if pane == 1u8 { g.a.x + g.gutter_a + 6.0 - m.scroll[ScrollId.EdXLeft.ix()] } else { g.b.x + g.gutter_b + 6.0 - m.scroll[ScrollId.EdX.ix()] }
+    let cx = std.f32.max(0.0, (x - x0) / g.cell)
+    (code.Pos { line: v.line, col: byte_at(e.source(v), v.a.to_u64(), v.b.to_u64(), cx) }, cx)
+}
+
+fn Desk.press_editor(mut d: Desk, a: EdAct, mods: u32) {
+    if a is .Map { d.press_map(); return }
+    let .Text { left } = a else { return }
+    d.app.focus_on(.Editor)
+    d.app.ed_view.words.clear()
+    let .Some(e) = d.app.take_ed() else { return }
+    let g = d.app.geo(e)
+    let (p, cell) = d.app.spot_in(e, g, left, d.x, d.y)
+    e.on_left = left
+    let extra = (mods & 1u32) != 0u32
+    d.app.ed_view.corner = if (mods & 4u32) != 0u32 && !left { .Some((p.line, cell)) } else { .None }
+    let b = if left { std.mem.replace(mut e.left, code.Buffer.new("")) } else { std.mem.replace(mut e.right, code.Buffer.new("")) }
+    if d.clicks == 2u32 { code.select_word_at(mut b, p) }
+    else if d.clicks == 3u32 { code.select_line_at(mut b, p.line) }
+    else if (mods & 2u32) != 0u32 { b.set_sel(code.Sel { anchor: b.main().anchor, head: p }) }
+    else if extra { b.add_sel(code.Sel { anchor: p, head: p }) }
+    else { b.set_sel(code.Sel { anchor: p, head: p }) }
+    d.app.ed_view.grab = b.main()
+    if left { e.left = move b } else { e.right = move b }
+    d.app.put_ed(move e)
+    d.app.drag = .Text { left }
+    d.app.awake()
+}
+
+fn Desk.drag_editor(mut d: Desk) {
+    if d.app.drag is .Minimap { y, at, per_pt } { d.app.scroll_to(.EdY, at + (d.y - y) * per_pt); return }
+    let .Text { left } = d.app.drag else { return }
+    let r = d.app.code_area()
+    let pull = if d.y < r.y { d.y - r.y } else if d.y > r.y + r.h { d.y - r.y - r.h } else { 0.0 }
+    d.app.ed_view.pull = pull
+    if pull != 0.0 && d.app.ed_view.pull_at == 0u64 { d.app.ed_view.pull_at = d.app.now }
+    let .Some(e) = d.app.take_ed() else { return }
+    let g = d.app.geo(e)
+    let (p, cell) = d.app.spot_in(e, g, left, d.x, std.f32.max(r.y, std.f32.min(r.y + r.h - 1.0, d.y)))
+    let grab = d.app.ed_view.grab
+    if d.app.ed_view.corner is .Some((line, from)) { e.select_box(line, from, p.line, cell) }
+    else {
+        let b = if left { std.mem.replace(mut e.left, code.Buffer.new("")) } else { std.mem.replace(mut e.right, code.Buffer.new("")) }
+        let head = code.Sel { anchor: p, head: p }
+        if d.clicks == 2u32 { code.select_word_at(mut b, p); head = b.main() }
+        if d.clicks == 3u32 { code.select_line_at(mut b, p.line); head = b.main() }
+        b.set_sel(if p < grab.lo() { code.Sel { anchor: grab.hi(), head: head.lo() } } else if d.clicks == 1u32 { code.Sel { anchor: grab.anchor, head: p } } else { code.Sel { anchor: grab.lo(), head: if head.hi() > grab.hi() { head.hi() } else { grab.hi() } } })
+        if left { e.left = move b } else { e.right = move b }
+    }
+    d.app.put_ed(move e)
+    d.app.awake()
+}
+
+/// Alt and drag: the same columns on every line.
+fn Ed.select_box(mut e: Ed, l0: u32, c0: f32, l1: u32, c1: f32) {
+    let first = true
+    for n in std.num.min(l0, l1)..std.num.max(l0, l1) + 1u32 {
+        let t = e.right.line(n)
+        let s = code.Sel { anchor: code.Pos { line: n, col: byte_at(t, 0u64, t.len(), c0) }, head: code.Pos { line: n, col: byte_at(t, 0u64, t.len(), c1) } }
+        if first { e.right.set_sel(s) } else { e.right.add_sel(s) }
+        first = false
+    }
+}
+
+/// Keep scrolling while the pointer is held outside. Called from `tick`.
+fn Desk.pull(mut d: Desk) {
+    let v = d.app.ed_view.pull
+    if v == 0.0 { return }
+    if !(d.app.drag is .Text { .. }) { d.app.ed_view.pull = 0.0; d.app.ed_view.pull_at = 0u64; return }
+    if d.app.now < d.app.ed_view.pull_at { return }
+    d.app.ed_view.pull_at = d.app.now + 16u64 * NS_MS
+    let y = d.app.scroll[ScrollId.EdY.ix()]
+    d.app.scroll_to(.EdY, y + std.f32.max(-60.0, std.f32.min(60.0, v)) * 0.5)
+    d.app.prepare_editor()
+    d.drag_editor()
+}
+
+/// The slider of the minimap: top and height inside the map.
+fn Ed.slider(e: Ed, y: f32, g: Geo) -> (f32, f32) {
+    let full = std.f32.max(1.0, std.f32.max(e.height(), g.r.h))
+    if e.two { return (y / full * g.r.h, std.f32.max(10.0, g.r.h * g.r.h / full)) }
+    let all = e.right.line_count().to_f32() * 2.0
+    let h = std.f32.max(8.0, g.r.h / full * all)
+    (std.f32.max(0.0, std.f32.min(std.f32.min(all, g.r.h) - h, y / full * all - e.map_window(y, g))), h)
+}
+
+fn Desk.press_map(mut d: Desk) {
+    let .Some(e) = d.app.take_ed() else { return }
+    let g = d.app.geo(e)
+    let y = d.app.scroll[ScrollId.EdY.ix()]
+    let (top, h) = e.slider(y, g)
+    let at = d.y - g.r.y
+    let all = if e.two { g.r.h } else { e.right.line_count().to_f32() * 2.0 }
+    let max = std.f32.max(0.0, e.height() - g.r.h)
+    if at < top || at > top + h {
+        let part = std.f32.max(0.0, std.f32.min(1.0, (at + (if e.two { 0.0 } else { e.map_window(y, g) })) / std.f32.max(1.0, all)))
+        y = std.f32.max(0.0, std.f32.min(max, part * e.height() - g.r.h / 2.0))
+    }
+    d.app.put_ed(move e)
+    d.app.scroll_to(.EdY, y)
+    d.app.drag = .Minimap { y: d.y, at: y, per_pt: max / std.f32.max(1.0, std.f32.min(all, g.r.h) - h) }
+}
+
+// ---- finding ----
+
+/// What the box asks for. A pattern with a mistake finds nothing.
+fn App.query(m: App) -> code.Query {
+    let t = m.fields[FieldId.Find.ix()].text()
+    if !m.ed_view.regex { return code.Query { text: code.unquote(t), case_sensitive: m.ed_view.case, whole_word: m.ed_view.word } }
+    code.Query.pattern(t, m.ed_view.case, m.ed_view.word) ?? code.Query { text: "" }
+}
+
+fn App.open_find(mut m: App, replace: bool) {
+    let .Some(e) = m.take_ed() else { return }
+    let s = if e.on_left { e.left.selected_text() } else { e.right.selected_text() }
+    let editable = !e.readonly
+    m.put_ed(move e)
+    m.ed_view.finding = true
+    if !s.is_empty() && !s.contains("\n") && s.len() < 200u64 { m.fields[FieldId.Find.ix()].put(s) }
+    m.focus_field(if replace && editable && !m.fields[FieldId.Find.ix()].text().is_empty() { .Replace } else { .Find })
+    m.ed_view.counted = .None
+    m.dirty = true
+}
+
+fn App.close_find(mut m: App) {
+    if !m.ed_view.finding { return }
+    m.ed_view.finding = false
+    m.dirty = true
+    if m.focus == .Field(.Find) || m.focus == .Field(.Replace) { m.focus_on(.Editor) }
+}
+
+/// The words in the box changed: show the first match from where the selection starts.
+fn App.find_changed(mut m: App) {
+    m.ed_view.counted = .None
+    m.dirty = true
+    let q = m.query()
+    if q.text.is_empty() { return }
+    let .Some(e) = m.take_ed() else { return }
+    let was = e.right.main()
+    e.right.set_sel(code.Sel { anchor: was.lo(), head: was.lo() })
+    if code.find_next(mut e.right, q, false) { e.reveal = 1u8 } else { e.right.set_sel(was) }
+    e.unhide(e.right.main().head.line)
+    m.put_ed(move e)
+}
+
+fn App.find_step(mut m: App, back: bool) {
+    let q = m.query()
+    if q.text.is_empty() { m.open_find(false); return }
+    let .Some(e) = m.take_ed() else { return }
+    if code.find_next(mut e.right, q, back) { e.on_left = false; e.reveal = 1u8; e.unhide(e.right.main().head.line) }
+    m.ed_view.counted = .None
+    m.put_ed(move e)
+    m.dirty = true
+}
+
+fn App.replace_step(mut m: App) {
+    let q = m.query()
+    let with = code.unquote(m.fields[FieldId.Replace.ix()].text())
+    let .Some(e) = m.take_ed() else { return }
+    if e.readonly || !code.replace_next(mut e.right, q, with) { m.put_ed(move e); return }
+    m.ed_view.counted = .None
+    m.edited(move e)
+}
+
+/// "3 of 17", counted again only when the text or the question changed.
+fn App.count_hits(mut m: App, uid: u32, e: Ed, q: code.Query) {
+    let want = (uid, e.right.rev(), q.text.clone())
+    if m.ed_view.counted is .Some(c) { if c == want { return } }
+    m.ed_view.counted = .Some(want)
+    let all = Vec.new<code.Hit>()
+    code.find_in_lines(e.right, q, 0u32, e.right.line_count() - 1u32, mut all)
+    m.ed_view.total = all.len().to_u32()
+    m.ed_view.nth = 0u32
+    let s = e.right.main()
+    for i in 0u64..all.len() { if all[i].line == s.lo().line && all[i].start == s.lo().col && all[i].end == s.hi().col { m.ed_view.nth = i.to_u32() + 1u32 } }
+}
+
+fn App.go_to_line(mut m: App, line: u32) {
+    if line == 0u32 { return }
+    if m.find_tab(m.active_tab() ?? 0u32) is .Some((b, t)) { m.benches[b].tabs[t].line = line; m.jump_to_line(b, t); m.focus_on(.Editor) }
+}

@@ -80,5 +80,6 @@ pub const IC_TARGET: u32 = 0xEBF8
 pub const IC_TERMINAL: u32 = 0xEA85
 pub const IC_WHOLE_WORD: u32 = 0xEB7E
 pub const IC_CASE: u32 = 0xEAB1
+pub const IC_REGEX: u32 = 0xEB38
 pub const IC_REPLACE: u32 = 0xEB3D
 pub const IC_REPLACE_ALL: u32 = 0xEB3C

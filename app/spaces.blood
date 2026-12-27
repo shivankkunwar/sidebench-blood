@@ -316,13 +316,14 @@ pub fn App.on_done(mut m: App, sid: u32, tag: Tag, cwd: str, move done: core.Don
                 } else if !st.is_repo {
                     m.repos[r].commits = .Some(Vec.new<core.CommitRow>())
                     m.repos[r].branches.clear()
+                    if sid == m.space_id() { m.graph_rebuild() }
                 }
                 m.out.push(.Metric("git_refresh\",\"spaceId\":${sid},\"full\":${need},\"isRepo\":${st.is_repo},\"changed\":${st.files.len()},\"ms\":${ms(m.now - m.repos[r].last_run)}"))
                 m.repos[r].status = .Some(move st)
             }
             if m.repos[r].again != 0u8 { m.refresh(sid, m.repos[r].again == 2u8, false) }
         }
-        .Log => if move done is .Log(rows) { m.repos[r].commits = .Some(move rows) },
+        .Log => if move done is .Log(rows) { m.repos[r].commits = .Some(move rows); if sid == m.space_id() { m.graph_rebuild() } },
         .Branches => if move done is .Branches(b) { m.repos[r].branches = move b },
         .Files => {
             m.repos[r].walking = false
@@ -367,6 +368,7 @@ pub fn App.on_done(mut m: App, sid: u32, tag: Tag, cwd: str, move done: core.Don
 
 /// Run every timer that is due.
 pub fn App.tick(mut m: App, now: u64) {
+    if !m.ed_view.words.is_empty() && m.now < m.ed_view.words_at && now >= m.ed_view.words_at { m.dirty = true }
     m.now = now
     if m.toast_until != 0u64 && now >= m.toast_until { m.toast = ""; m.toast_until = 0u64; m.dirty = true }
     if m.blinks() && now >= m.blink_at { m.blink = !m.blink; m.blink_at = now + BLINK_NS; m.dirty = true }
@@ -424,6 +426,8 @@ pub fn App.deadline(m: App) -> u64 {
         if r.due != 0u64 && !r.busy { d = std.num.min(d, r.due) }
         if !r.ports.is_empty() && !m.port_busy { d = std.num.min(d, m.port_at) }
     }
+    if !m.ed_view.words.is_empty() && m.now < m.ed_view.words_at { d = std.num.min(d, m.ed_view.words_at) }
+    if m.ed_view.pull_at != 0u64 { d = std.num.min(d, m.ed_view.pull_at) }
     let s = m.search_deadline()
     if s != 0u64 { std.num.min(d, s) } else { d }
 }

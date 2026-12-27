@@ -3,7 +3,7 @@
 /// Views are plain functions, so tests can build a frame without a window and look inside it.
 namespace sidebench
 
-@derive(Copy, Eq, Show) pub enum Face { Ui, Semi, Mono, Icon }
+@derive(Copy, Eq, Show) pub enum Face { Ui, Semi, Mono, MonoItalic, MonoBold, Icon }
 
 /// Text widths per point of font size. ASCII comes from a table, so layout never calls the host.
 pub struct Gauge {
@@ -11,25 +11,27 @@ pub struct Gauge {
     semi: Vec<f32>
     mono: f32
     mono_face: u8
+    italic_face: u8
+    bold_face: u8
     icon_face: u8
 }
 
 /// Fixed widths for tests.
 pub fn Gauge.fixed() -> Gauge {
-    let g = Gauge { ui: Vec.new<f32>(), semi: Vec.new<f32>(), mono: 0.6, mono_face: ui.FACE_MONO, icon_face: ui.FACE_REGULAR }
+    let g = Gauge { ui: Vec.new<f32>(), semi: Vec.new<f32>(), mono: 0.6, mono_face: ui.FACE_MONO, italic_face: ui.FACE_MONO, bold_face: ui.FACE_MONO, icon_face: ui.FACE_REGULAR }
     for _ in 0..95 { g.ui.push(0.52); g.semi.push(0.55) }
     g
 }
 
-pub fn Gauge.measured(sh: ui.Window, mono_face: u8, icon_face: u8) -> Gauge needs { ui.WindowHost } {
-    let g = Gauge { ui: Vec.new<f32>(), semi: Vec.new<f32>(), mono: 0.6, mono_face, icon_face }
+pub fn Gauge.measured(sh: ui.Window, font: TermFont, icon_face: u8) -> Gauge needs { ui.WindowHost } {
+    let g = Gauge { ui: Vec.new<f32>(), semi: Vec.new<f32>(), mono: 0.6, mono_face: font.face, italic_face: font.italic, bold_face: font.bold, icon_face }
     for c in 32u32..127u32 {
         // Ten copies, so rounding to whole pixels hardly shows.
         let s = std.text.from_scalar(c).repeat(10u64)
         g.ui.push(sh.measure_text(s, 12.0, ui.FACE_REGULAR, "") / 120.0)
         g.semi.push(sh.measure_text(s, 12.0, ui.FACE_SEMIBOLD, "") / 120.0)
     }
-    let m = sh.measure_text("MMMMMMMMMM", 12.0, mono_face, "") / 120.0
+    let m = sh.measure_text("MMMMMMMMMM", 12.0, font.face, "") / 120.0
     if m > 0.3 { g.mono = m }
     g
 }
@@ -37,7 +39,7 @@ pub fn Gauge.measured(sh: ui.Window, mono_face: u8, icon_face: u8) -> Gauge need
 pub fn Gauge.width(g: Gauge, s: str, size: f32, face: Face) -> f32 {
     if face == .Icon { return size }
     let w: f32 = 0.0
-    if face == .Mono { return s.str_width().to_f32() * g.mono * size }
+    if face == .Mono || face == .MonoItalic || face == .MonoBold { return s.str_width().to_f32() * g.mono * size }
     let table = if face == .Semi { g.semi.view_of() } else { g.ui.view_of() }
     let i = 0u64
     let n = s.len()
@@ -293,7 +295,7 @@ pub fn Frame.kbd(mut f: Frame, x: f32, cy: f32, s: str) -> f32 {
 // ---- to the screen ----
 
 fn font_of(g: Gauge, i: Ink) -> ui.Font {
-    let face = match i.face { .Ui => ui.FACE_REGULAR, .Semi => ui.FACE_SEMIBOLD, .Mono => g.mono_face, .Icon => g.icon_face }
+    let face = match i.face { .Ui => ui.FACE_REGULAR, .Semi => ui.FACE_SEMIBOLD, .Mono => g.mono_face, .MonoItalic => g.italic_face, .MonoBold => g.bold_face, .Icon => g.icon_face }
     ui.Font { explicit_face: true, ..ui.Font.aligned(i.size, face, i.align) }
 }
 

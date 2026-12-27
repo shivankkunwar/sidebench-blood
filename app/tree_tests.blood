@@ -1,0 +1,293 @@
+/// Tests for Explorer file tree and file icon accents.
+namespace sidebench
+
+fn feed_files(mut d: Desk, move files: Vec<str>) {
+    let sid = d.app.space_id()
+    let cwd = d.app.cwd()
+    d.app.on_done(sid, .Files, cwd, .Files(move files))
+    d.draw()
+}
+
+fn feed_status(mut d: Desk, move files: Vec<core.ChangedFile>) {
+    let sid = d.app.space_id()
+    let cwd = d.app.cwd()
+    let st = core.RepoStatus { is_repo: true, branch: "main", head_oid: "abc1234", files: move files }
+    d.app.on_done(sid, .Status, cwd, .Status(move st))
+    d.draw()
+}
+
+test "file accent colours match fileIcons.ts" {
+    assert file_accent("index.ts") == 0x3178C6u32
+    assert file_accent("Button.TSX") == 0x3178C6u32
+    assert file_accent("app.mjs") == 0xE8D44Du32
+    assert file_accent("ExplorerTree.vue") == 0x41B883u32
+    assert file_accent("main.rs") == 0xDEA584u32
+    assert file_accent("package.json") == 0xCBCB41u32
+    assert file_accent("tokens.scss") == 0x569CD6u32
+    assert file_accent("index.html") == 0xE44D26u32
+    assert file_accent("README.md") == 0x519ABAu32
+    assert file_accent("Cargo.toml") == 0xA074C4u32
+    assert file_accent("ci.yml") == 0xA074C4u32
+    assert file_accent("build.sh") == 0x73C991u32
+    assert file_accent("setup.ps1") == 0x73C991u32
+    assert file_accent(".gitignore") == 0x8B949Eu32
+    assert file_accent("Makefile") == 0x8B949Eu32
+    assert file_accent("trailing.") == 0x8B949Eu32
+    assert file_accent("data.bin") == 0x8B949Eu32
+}
+
+test "explorer tree builds sorted folders before files and expands/collapses" {
+    let d = desk_on("/work/demo")
+    d.click_on("Review")
+    assert d.shows("No files indexed yet.")
+
+    let files: Vec<str> = [
+        "README.md",
+        "src/main.rs",
+        "src/lib/util.ts",
+        "App/Root.vue",
+        "docs/guide.md",
+    ]
+    feed_files(mut d, move files)
+
+    // Top level: App, docs, src (case-insensitive sorted dirs), then README.md.
+    assert d.app.tree.rows.len() == 4u64
+    assert d.app.tree.rows[0u64].name == "App" && d.app.tree.rows[0u64].is_dir
+    assert d.app.tree.rows[1u64].name == "docs" && d.app.tree.rows[1u64].is_dir
+    assert d.app.tree.rows[2u64].name == "src" && d.app.tree.rows[2u64].is_dir
+    assert d.app.tree.rows[3u64].name == "README.md" && !d.app.tree.rows[3u64].is_dir
+    assert d.shows("README.md")
+    assert !d.shows("main.rs")
+
+    // Expand src, then src/lib.
+    d.click_on("src")
+    d.draw()
+    assert d.shows("main.rs")
+    assert d.shows("lib")
+    assert !d.shows("util.ts")
+
+    d.click_on("src/lib")
+    d.draw()
+    assert d.shows("util.ts")
+    assert d.app.tree.rows.len() == 7u64
+
+    // Collapse Folders button collapses every expanded directory.
+    d.click_on("Collapse Folders")
+    d.draw()
+    assert d.app.tree.rows.len() == 4u64
+    assert !d.shows("main.rs")
+
+    // Toggling the root bar hides and restores the tree.
+    d.click_on("src")
+    d.draw()
+    assert d.shows("main.rs")
+    d.app.tree_act(.ToggleRoot, 1u32)
+    d.draw()
+    assert d.app.tree.rows.is_empty()
+    assert !d.shows("No files indexed yet.")
+    d.app.tree_act(.ToggleRoot, 1u32)
+    d.draw()
+    assert d.shows("main.rs")
+}
+
+test "single click opens preview tab, double click pins, active file reveals parents" {
+    let d = desk_on("/work/demo")
+    d.click_on("Review")
+    let files: Vec<str> = ["Cargo.toml", "README.md", "src/deep/leaf.ts"]
+    feed_files(mut d, move files)
+
+    // Single click -> preview tab.
+    d.click_on("README.md")
+    d.draw()
+    assert d.app.active_path() == "README.md"
+    let b = d.app.bench_ix(d.app.space_id()) ?? 0u64
+    assert d.app.benches[b].tabs.len() == 1u64
+    assert d.app.benches[b].tabs[0u64].preview
+
+    // Single click on another file replaces preview tab.
+    d.click_on("Cargo.toml")
+    d.draw()
+    assert d.app.benches[b].tabs.len() == 1u64
+    assert d.app.active_path() == "Cargo.toml"
+    assert d.app.benches[b].tabs[0u64].preview
+
+    // Double click the tree row for Cargo.toml to pin it.
+    let rx: f32 = 0.0
+    let ry: f32 = 0.0
+    for s in d.frame.spots {
+        if s.act is .Tree(.Row(_)) && d.frame.buf[s.off..s.off + s.len] == "Cargo.toml" {
+            rx = s.r.x + s.r.w / 2.0
+            ry = s.r.y + s.r.h / 2.0
+        }
+    }
+    assert rx > 0.0
+    d.tap(rx, ry, 0u32, 2u32)
+    d.draw()
+    assert !d.app.benches[b].tabs[0u64].preview
+
+    // Opening a deeply nested file automatically opens its parent folders.
+    assert !d.shows("leaf.ts")
+    d.app.open_tab("src/deep/leaf.ts", .File, true, 0u32)
+    d.draw()
+    assert d.app.tree.rows.len() == 5u64
+
+    // Manually collapsing src keeps it collapsed while active file stays the same.
+    d.click_on("src")
+    d.draw()
+    assert d.app.tree.rows.len() == 3u64
+}
+
+test "explorer shows git status letters and dirty folder dots" {
+    let d = desk_on("/work/demo")
+    d.click_on("Review")
+    let files: Vec<str> = ["README.md", "src/mod.rs", "src/new.ts"]
+    feed_files(mut d, move files)
+
+    let changed: Vec<core.ChangedFile> = [
+        core.ChangedFile { path: "README.md", unstaged: 77u8 },
+        core.ChangedFile { path: "src/mod.rs", staged: 65u8 },
+        core.ChangedFile { path: "src/new.ts", untracked: true },
+    ]
+    feed_status(mut d, move changed)
+
+    // Top-level README.md shows M badge; expanding src shows A and U.
+    assert d.shows("M")
+    d.click_on("src")
+    d.draw()
+    assert d.shows("A")
+    assert d.shows("U")
+}
+
+test "inline create entry for file and folder, cancel, and refresh" {
+    let d = desk_on("/work/demo")
+    d.click_on("Review")
+    let _ = d.asked()
+
+    // New File + Enter submits Create job with normalized slashes.
+    d.click_on("New File")
+    d.draw()
+    assert d.app.focus == .Field(.NewEntry)
+    d.typing("src\\hello.ts")
+    d.keys("enter")
+    let jobs = d.asked()
+    let saw_file = false
+    for j in jobs {
+        if j == (core.Job.Create { rel: "src/hello.ts", is_dir: false }) { saw_file = true }
+    }
+    assert saw_file
+    assert d.app.tree.create == .None
+
+    // New Folder + Add button submits directory Create job.
+    d.click_on("New Folder")
+    d.draw()
+    d.typing("assets/icons")
+    d.click_on("Add")
+    d.draw()
+    let jobs2 = d.asked()
+    let saw_dir = false
+    for j in jobs2 {
+        if j == (core.Job.Create { rel: "assets/icons", is_dir: true }) { saw_dir = true }
+    }
+    assert saw_dir
+
+    // Escape cancels without queuing a job.
+    d.click_on("New File")
+    d.draw()
+    d.typing("ignored.ts")
+    d.keys("esc")
+    assert d.asked().is_empty()
+    assert d.app.tree.create == .None
+
+    // Finish the initial file walk so Refresh Explorer triggers a new ListFiles.
+    feed_files(mut d, Vec.new<str>())
+    let _ = d.asked()
+    d.click_on("Refresh Explorer")
+    let jobs3 = d.asked()
+    let saw_list = false
+    for j in jobs3 {
+        if j == .ListFiles { saw_list = true }
+    }
+    assert saw_list
+}
+
+test "open folder state belongs to each space" {
+    let d = desk_on("/work/alpha")
+    d.click_on("Review")
+    let f1: Vec<str> = ["src/a.rs", "README.md"]
+    feed_files(mut d, move f1)
+    let s1 = d.app.space_id()
+
+    d.click_on("src")
+    d.draw()
+    assert d.shows("a.rs")
+
+    // Add second space with its own src folder.
+    d.app.apply(.AddSpace { name: "beta", cwd: "/work/beta" })
+    let f2: Vec<str> = ["src/b.rs", "README.md"]
+    feed_files(mut d, move f2)
+    assert !d.shows("b.rs")
+
+    // Switch back to first space: src is still expanded.
+    d.app.apply(.SwitchSpace { id: s1 })
+    d.draw()
+    assert d.shows("a.rs")
+}
+
+test "keyboard navigation in explorer tree" {
+    let d = desk_on("/work/demo")
+    d.click_on("Review")
+    let files: Vec<str> = ["README.md", "src/a.rs", "src/b.rs"]
+    feed_files(mut d, move files)
+
+    // Focus tree on first row (src).
+    d.app.focus_on(.Tree)
+    d.app.tree.at = 0u32
+    d.draw()
+
+    // Right expands src; second Right enters first child (a.rs).
+    d.keys("right")
+    assert d.app.tree.rows.len() == 4u64
+    assert d.app.tree.at == 0u32
+    d.keys("right")
+    assert d.app.tree.at == 1u32
+
+    // Down moves to b.rs; Left jumps back to parent src; second Left collapses src.
+    d.keys("down")
+    assert d.app.tree.at == 2u32
+    d.keys("left")
+    assert d.app.tree.at == 0u32
+    d.keys("left")
+    assert d.app.tree.rows.len() == 2u64
+
+    // End jumps to README.md; Enter opens it pinned.
+    d.keys("end")
+    assert d.app.tree.at == 1u32
+    d.keys("enter")
+    assert d.app.active_path() == "README.md"
+    let b = d.app.bench_ix(d.app.space_id()) ?? 0u64
+    assert !d.app.benches[b].tabs[0u64].preview
+}
+
+test "explorer handles 50000 files without drawing off-screen rows" {
+    let d = desk_on("/work/big")
+    d.click_on("Review")
+    let files = Vec.with_capacity<str>(50_000u64)
+    for dir in 0u64..100u64 {
+        for sub in 0u64..10u64 {
+            for f in 0u64..50u64 {
+                files.push("d${dir}/s${sub}/f${f}.ts")
+            }
+        }
+    }
+    assert files.len() == 50_000u64
+    feed_files(mut d, move files)
+
+    // Only the 100 top-level folders are visible initially.
+    assert d.app.tree.rows.len() == 100u64
+    // Frame only draws rows inside the viewport, far fewer than 100 rows.
+    let row_spots = 0u64
+    for s in d.frame.spots {
+        if s.act is .Tree(.Row(_)) { row_spots += 1u64 }
+    }
+    assert row_spots > 10u64 && row_spots < 45u64
+}

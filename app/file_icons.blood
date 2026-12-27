@@ -1,0 +1,21 @@
+/// Seti-like accent colour for a file name, matching the original `fileIcons.ts`.
+namespace sidebench
+
+pub fn file_accent(name: str) -> u32 {
+    let dot = name.rfind(".") ?? 0u64
+    if dot == 0u64 || dot + 1u64 >= name.len() { return 0x8B949Eu32 }
+    let ext = std.text.ascii_lower_str(name[dot + 1u64..name.len()].clone())
+    match ext {
+        "ts" | "tsx" => 0x3178C6u32,
+        "js" | "jsx" | "mjs" | "cjs" => 0xE8D44Du32,
+        "vue" => 0x41B883u32,
+        "rs" => 0xDEA584u32,
+        "json" => 0xCBCB41u32,
+        "css" | "scss" => 0x569CD6u32,
+        "html" => 0xE44D26u32,
+        "md" => 0x519ABAu32,
+        "toml" | "yaml" | "yml" => 0xA074C4u32,
+        "sh" | "ps1" => 0x73C991u32,
+        _ => 0x8B949Eu32,
+    }
+}

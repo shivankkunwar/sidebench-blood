@@ -69,3 +69,30 @@ test "replace_next and replace_every with single undo step" {
     assert b2.undo()
     assert b2.equals("aa bb aa\ncc aa dd")
 }
+
+test "patterns, groups in the replacement, and a broken pattern" {
+    let b = Buffer.new("let a1 = b22;\nlet A333 = 0;\n")
+    let .Some(q) = Query.pattern("([a-z])(\\d+)", false, false) else { assert false; return }
+    let hits: Vec<Hit> = []
+    find_in_lines(b, q, 0u32, 1u32, mut hits)
+    assert hits.len() == 3u64
+    assert hits[2u64].start == 4u32 && hits[2u64].end == 8u32
+    assert replace_every(mut b, q, "$$2_$$1$$$$$$&") == 3u32
+    assert b.equals("let 1_a$$a1 = 22_b$$b22;\nlet 333_A$$A333 = 0;\n")
+    assert Query.pattern("(oops", true, false) is .None
+}
+
+test "an empty match never loops" {
+    let b = Buffer.new("aab\n\nxa")
+    let .Some(q) = Query.pattern("a*", true, false) else { assert false; return }
+    let hits: Vec<Hit> = []
+    find_in_lines(b, q, 0u32, 2u32, mut hits)
+    assert hits.len() == 2u64
+    let .Some(e) = Query.pattern("^|$$", true, false) else { assert false; return }
+    assert !find_next(mut b, e, false)
+}
+
+test "escapes in the search box" {
+    assert unquote("a\\nb\\t\\\\n") == "a\nb\t\\n"
+    assert unquote("50%") == "50%"
+}

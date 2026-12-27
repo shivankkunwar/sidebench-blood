@@ -15,12 +15,11 @@ pub struct Desk {
     click_x: f32
     click_y: f32
     /// The key that was just used as a shortcut also sends its character; drop that.
-    eat_text: bool
     over: Act
 }
 
 pub fn Desk.new(move app: App, move g: Gauge) -> Desk {
-    Desk { app: move app, frame: Frame.new(move g), x: FAR, y: FAR, held: .None, right: false, clicks: 0u32, click_at: 0u64, click_x: 0.0, click_y: 0.0, eat_text: false, over: .None }
+    Desk { app: move app, frame: Frame.new(move g), x: FAR, y: FAR, held: .None, right: false, clicks: 0u32, click_at: 0u64, click_x: 0.0, click_y: 0.0, over: .None }
 }
 
 /// The pointer shape for what lies under it.
@@ -56,6 +55,7 @@ pub fn Desk.caret(d: Desk) -> ui.Rect {
 
 /// Build the frame for the current state.
 pub fn Desk.draw(mut d: Desk) {
+    d.app.prepare_editor()
     d.frame.reset(d.app.w, d.app.h, d.x, d.y, d.held)
     view(d.app, mut d.frame)
 }
@@ -179,7 +179,15 @@ pub fn Desk.on_host(mut d: Desk, ev: ui.engine.HostEvent, ime: str) {
         ui.engine.EV_FOCUS => d.app.on_window_focus(true),
         ui.engine.EV_BLUR => { d.app.on_window_focus(false); d.held = .None; d.app.drag = .None }
         ui.engine.EV_TEXT => {
-            if d.eat_text { return }
+            // Linux sends Alt and a letter as text; Windows and macOS send it as a key.
+            if (ev.mods & 5u32) == 4u32 && ev.b > 32i32 && ev.b < 127i32 {
+                let key = unshifted(ev.b)
+                let in_term = d.app.focus is .Term(_)
+                if !in_term || shortcut(key, ev.mods & 15u32, d.app.mac, d.app.reviewing(), true) is .Some(_) {
+                    d.on_key(event(ui.engine.EV_KEY, ev.mods, key, 0i32))
+                    return
+                }
+            }
             if d.app.focus is .Term(id) { if !d.app.covered() { d.to_term(id, ev, ime) } }
             else if ev.b >= 32i32 && ev.b != 127i32 && (ev.b < 0xF700i32 || ev.b > 0xF8FFi32) { d.app.type_text(std.text.from_scalar(ev.b.to_u32())) }
         }
@@ -448,23 +456,30 @@ fn Desk.on_wheel(mut d: Desk, ev: ui.engine.HostEvent) {
 fn Desk.on_key(mut d: Desk, ev: ui.engine.HostEvent) {
     let mods = ev.mods & 15u32
     let again = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
-    d.eat_text = false
     let in_term = d.app.focus is .Term(_)
     if shortcut(ev.a, mods, d.app.mac, d.app.reviewing(), in_term) is .Some(c) {
-        d.eat_text = true
         if !again { if d.app.top is .None || (d.app.top is .Quick && c == .QuickOpen) { d.app.run_cmd(c) } }
         return
     }
-    if d.app.key_top(ev.a) { d.eat_text = true; return }
+    if d.app.key_top(ev.a) { return }
     // The space bar never arrives as text.
     if ev.a == KEY_SPACE && (mods & 13u32) == 0u32 && !(d.app.focus is .Term(_)) { d.app.type_text(" "); return }
     match d.app.focus {
         .Term(id) => d.to_term(id, ev, ""),
-        .Field(id) => if d.app.key_field(id, ev.a, mods) { d.eat_text = true },
-        .Editor => if d.app.key_editor(ev.a, mods) { d.eat_text = true },
-        .Tree => if d.app.key_tree(ev.a, mods) { d.eat_text = true },
+        .Field(id) => { let _ = d.app.key_field(id, ev.a, mods) }
+        .Editor => { let _ = d.app.key_editor(ev.a, mods) }
+        .Tree => { let _ = d.app.key_tree(ev.a, mods) }
         .None => {}
     }
+}
+
+/// The key that types this character on a US board, without Shift.
+fn unshifted(c: i32) -> i32 {
+    if c >= 65i32 && c <= 90i32 { return c + 32i32 }
+    let up = "~!@#$$%^&*()_+{}|:\"<>?"
+    let low = "`1234567890-=[]\\;',./"
+    for i in 0u64..up.len() { if up.byte(i).to_i32() == c { return low.byte(i).to_i32() } }
+    c
 }
 
 /// Characters for the focused field or editor.
@@ -500,7 +515,8 @@ fn App.field_changed(mut m: App, id: FieldId) {
     match id {
         .Search => m.search_changed(),
         .Quick => m.quick_changed(),
-        .Filter | .Branch => m.scroll_to(.Graph, 0.0),
+        .Filter => { m.scroll_to(.Graph, 0.0); m.graph_rebuild() }
+        .Branch => m.scroll_to(.Branches, 0.0),
         .Find => m.find_changed(),
         _ => {}
     }

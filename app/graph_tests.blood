@@ -1,0 +1,314 @@
+/// Tests for the commit graph view.
+namespace sidebench
+
+fn make_commit(
+    hash: str,
+    short_hash: str,
+    move parents: Vec<str>,
+    author: str,
+    rel: str,
+    move refs: Vec<str>,
+    is_head: bool,
+    subject: str,
+    lane: u32,
+    move incoming: Vec<u32>,
+    move pass: Vec<u32>,
+    move parent_lanes: Vec<u32>,
+) -> core.CommitRow {
+    core.CommitRow {
+        hash: hash.clone(),
+        short_hash: short_hash.clone(),
+        parents: move parents,
+        author: author.clone(),
+        relative_time: rel.clone(),
+        refs: move refs,
+        is_head,
+        subject: subject.clone(),
+        lane,
+        incoming_lanes: move incoming,
+        pass_lanes: move pass,
+        parent_lanes: move parent_lanes,
+    }
+}
+
+fn graph_desk(move st: core.RepoStatus, move commits: Vec<core.CommitRow>, move branches: Vec<core.BranchInfo>) -> Desk {
+    let d = desk_on("/work/demo")
+    let sid = d.app.space_id()
+    d.app.show_view(.Git)
+    d.app.on_done(sid, .Status, "/work/demo", .Status(move st))
+    d.app.on_done(sid, .Log, "/work/demo", .Log(move commits))
+    d.app.on_done(sid, .Branches, "/work/demo", .Branches(move branches))
+    let _ = d.asked()
+    d.draw()
+    d
+}
+
+fn merge_heavy_commits() -> Vec<core.CommitRow> {
+    let out = Vec.new<core.CommitRow>()
+    // c0: merge commit on lane 0 with 2 parents on lanes 0 and 1
+    out.push(make_commit(
+        "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111", "aaaa111",
+        ["bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222", "cccc3333cccc3333cccc3333cccc3333cccc3333"],
+        "Alice", "2 minutes ago", ["main", "origin/main"], true, "Merge branch 'feat/ui'",
+        0u32, [], [], [0u32, 1u32],
+    ))
+    // c1: side branch commit on lane 1 with pass lane 0, branching to lane 2
+    out.push(make_commit(
+        "cccc3333cccc3333cccc3333cccc3333cccc3333", "cccc333",
+        ["dddd4444dddd4444dddd4444dddd4444dddd4444", "eeee5555eeee5555eeee5555eeee5555eeee5555"],
+        "Bob", "1 hour ago", ["feat/ui", "tag: v1.0"], false, "Merge helper into feat/ui",
+        1u32, [1u32], [0u32], [1u32, 2u32],
+    ))
+    // c2: lane 2 commit
+    out.push(make_commit(
+        "eeee5555eeee5555eeee5555eeee5555eeee5555", "eeee555",
+        ["dddd4444dddd4444dddd4444dddd4444dddd4444"],
+        "Cara", "3 hours ago", [], false, "Add lane helper",
+        2u32, [2u32], [0u32, 1u32], [1u32],
+    ))
+    // c3: lane 0 commit
+    out.push(make_commit(
+        "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222", "bbbb222",
+        ["dddd4444dddd4444dddd4444dddd4444dddd4444"],
+        "Alice", "5 hours ago", [], false, "Update docs",
+        0u32, [0u32], [1u32], [0u32],
+    ))
+    // c4: root commit merging lanes 0 and 1
+    out.push(make_commit(
+        "dddd4444dddd4444dddd4444dddd4444dddd4444", "dddd444",
+        [],
+        "Alice", "1 day ago", [], false, "Initial commit",
+        0u32, [0u32, 1u32], [], [],
+    ))
+    out
+}
+
+fn sample_branches() -> Vec<core.BranchInfo> {
+    let bs = Vec.new<core.BranchInfo>()
+    bs.push(core.BranchInfo { name: "main", current: true })
+    bs.push(core.BranchInfo { name: "feat/ui", current: false })
+    bs
+}
+
+test "graph merge-heavy lanes, refs, working changes and virtualized drawing" {
+    let files = Vec.new<core.ChangedFile>()
+    files.push(core.ChangedFile { path: "a.txt", staged: 0u8, unstaged: 77u8, untracked: false })
+    let st = core.RepoStatus {
+        is_repo: true,
+        branch: "main",
+        head_oid: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+        ahead: 1u32,
+        behind: 2u32,
+        upstream: .Some("origin/main"),
+        files: move files,
+    }
+    let d = graph_desk(move st, merge_heavy_commits(), sample_branches())
+    assert d.app.graph.max_lane == 2u32
+    assert d.app.graph.rows.len() == 5u64
+    assert d.shows("GRAPH")
+    assert d.shows("Working Changes")
+    assert d.seek("Merge branch 'feat/ui'") is .Some(_)
+    assert d.shows("origin/main")
+    assert d.shows("v1.0")
+    assert d.frame.curves.len() > 0u64
+
+    // Toggle collapses and reopens the graph body.
+    d.click_on("GRAPH")
+    d.draw()
+    assert !d.app.graph.open
+    assert d.seek("Merge branch 'feat/ui'") is .None
+    d.click_on("GRAPH")
+    d.draw()
+    assert d.app.graph.open
+    assert d.seek("Merge branch 'feat/ui'") is .Some(_)
+
+    // Large history only draws visible rows (not all 80 commits).
+    let many = Vec.new<core.CommitRow>()
+    for i in 0u32..80u32 {
+        many.push(make_commit("h${i}", "h${i}", [], "Dev", "1d", [], i == 0u32, "commit-${i}", 0u32, [], [], []))
+    }
+    let sid = d.app.space_id()
+    d.app.on_done(sid, .Log, "/work/demo", .Log(move many))
+    d.draw()
+    assert d.app.graph.rows.len() == 80u64
+    assert d.shows("commit-0")
+    assert !d.shows("commit-79")
+}
+
+test "graph filter, escape, go to head and sync buttons" {
+    let st = core.RepoStatus { is_repo: true, branch: "main", head_oid: "aaaa", upstream: .Some("origin/main") }
+    let d = graph_desk(move st, merge_heavy_commits(), sample_branches())
+
+    // Open filter and match by author (case-insensitive).
+    d.click_on("Filter")
+    assert d.app.graph.filter_open
+    assert d.app.focus == .Field(.Filter)
+    d.typing("cara")
+    assert d.app.graph.rows.len() == 1u64
+    assert d.shows("Add lane helper")
+    assert !d.shows("Initial commit")
+
+    // Escape closes filter and restores all rows.
+    d.keys("esc")
+    assert !d.app.graph.filter_open
+    assert d.app.graph.rows.len() == 5u64
+    assert d.shows("Initial commit")
+
+    // Toolbar Fetch / Pull / Push queue exact sync jobs.
+    let sid = d.app.space_id()
+    d.click_on("Fetch")
+    let jf = d.asked()
+    assert jf.len() == 1u64
+    assert jf[0u64] == core.Job.Sync { op: .Fetch }
+    d.app.on_done(sid, .Git { note: "git fetch done", clear_commit: false }, "/work/demo", .Did(""))
+    let _ = d.asked()
+
+    d.click_on("Pull")
+    let jp = d.asked()
+    assert jp.len() == 1u64
+    assert jp[0u64] == core.Job.Sync { op: .Pull }
+    d.app.on_done(sid, .Git { note: "git pull done", clear_commit: false }, "/work/demo", .Did(""))
+    let _ = d.asked()
+
+    d.click_on("Push")
+    let jpu = d.asked()
+    assert jpu.len() == 1u64
+    assert jpu[0u64] == core.Job.Sync { op: .Push }
+    d.app.on_done(sid, .Git { note: "git push done", clear_commit: false }, "/work/demo", .Did(""))
+    let _ = d.asked()
+
+    // Go to HEAD selects HEAD commit.
+    d.click_on("Go to Current History Item")
+    assert d.app.graph.selected == "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
+}
+
+test "graph branch popup and detached head" {
+    let commits = Vec.new<core.CommitRow>()
+    commits.push(make_commit(
+        "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222", "bbbb222",
+        [], "Alice", "1h", ["HEAD"], true, "Detached tip", 0u32, [], [], [],
+    ))
+    let st = core.RepoStatus { is_repo: true, branch: "(detached)", head_oid: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222" }
+    let d = graph_desk(move st, move commits, sample_branches())
+    assert d.shows("(detached)")
+    assert d.shows("HEAD")
+
+    // Open branch popup and switch to feat/ui.
+    d.click_on("Branch: (detached)")
+    d.draw()
+    assert d.app.graph.branch_open
+    assert d.shows("feat/ui")
+    d.click_on("feat/ui")
+    assert !d.app.graph.branch_open
+    let j1 = d.asked()
+    assert j1.len() == 1u64
+    assert j1[0u64] == core.Job.SwitchBranch { name: "feat/ui", create: false }
+    let sid = d.app.space_id()
+    d.app.on_done(sid, .Git { note: "Switched to feat/ui", clear_commit: false }, "/work/demo", .Did(""))
+    let _ = d.asked()
+
+    // Reopen branch popup and create a new branch via Enter.
+    d.click_on("Branch: (detached)")
+    d.draw()
+    assert d.app.focus == .Field(.Branch)
+    d.typing("release/1")
+    d.keys("enter")
+    assert !d.app.graph.branch_open
+    let j2 = d.asked()
+    assert j2.len() == 1u64
+    assert j2[0u64] == core.Job.SwitchBranch { name: "release/1", create: true }
+}
+
+test "graph expand commit, open commit file and context menus" {
+    let st = core.RepoStatus { is_repo: true, branch: "main", head_oid: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111" }
+    let d = graph_desk(move st, merge_heavy_commits(), sample_branches())
+    let sid = d.app.space_id()
+
+    // Click commit row expands it and requests CommitFiles.
+    d.click_on("Update docs")
+    d.draw()
+    assert d.shows("Loading…")
+    let jobs = d.asked()
+    assert jobs.len() == 1u64
+    assert jobs[0u64] == core.Job.CommitFiles { hash: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222" }
+
+    // Feed commit files answer -> file rows appear; clicking opens a .Commit tab.
+    let cfiles = Vec.new<core.CommitFile>()
+    cfiles.push(core.CommitFile { status: 77u8, path: "docs/guide.md" })
+    cfiles.push(core.CommitFile { status: 68u8, path: "docs/old.md" })
+    d.app.on_done(sid, .CommitFiles, "/work/demo", .CommitFiles { hash: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222", files: move cfiles })
+    d.draw()
+    assert !d.shows("Loading…")
+    assert d.shows("guide.md")
+    d.click_on("docs/guide.md • M")
+    d.draw()
+    let b = d.app.bench_ix(sid) ?? 0u64
+    assert d.app.benches[b].tabs.len() == 1u64
+    assert d.app.benches[b].tabs[0u64].mode == .Commit
+    assert d.app.benches[b].tabs[0u64].hash == "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
+    assert d.app.benches[b].tabs[0u64].parent == "dddd4444dddd4444dddd4444dddd4444dddd4444"
+    let _ = d.asked()
+
+    // Right-click on HEAD commit: Cherry Pick is disabled; Copy Commit ID clips hash.
+    let .Some(hp) = d.seek("Merge branch 'feat/ui'") else { assert false; return }
+    d.tap(hp.0, hp.1, 1u32, 1u32)
+    d.draw()
+    assert d.shows("Open Changes")
+    assert d.shows("Checkout (Detached)")
+    assert d.shows("Create Branch...")
+    assert d.shows("Create Tag...")
+    assert d.shows("Copy Commit ID")
+    assert d.shows("Copy Commit Message")
+    d.click_on("Copy Commit ID")
+    let clipped = false
+    for o in d.app.out { if o is .Clip(s) { if s == "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111" { clipped = true } } }
+    assert clipped
+    assert d.app.toast == "Copied aaaa111"
+
+    // Right-click on non-HEAD commit -> Cherry Pick confirmation.
+    let .Some(np) = d.seek("Add lane helper") else { assert false; return }
+    d.tap(np.0, np.1, 1u32, 1u32)
+    d.draw()
+    d.click_on("Cherry Pick")
+    d.draw()
+    assert d.shows("Cherry-pick eeee555")
+    d.click_on("Cherry Pick")
+    let cp = d.asked()
+    assert cp.len() == 1u64
+    assert cp[0u64] == core.Job.CommitAct { hash: "eeee5555eeee5555eeee5555eeee5555eeee5555", action: .CherryPick, name: "" }
+    d.app.on_done(sid, .Git { note: "Cherry-picked eeee555", clear_commit: false }, "/work/demo", .Did(""))
+    let _ = d.asked()
+
+    // Right-click -> Create Tag... opens prompt, typing + Enter queues tag job.
+    d.tap(np.0, np.1, 1u32, 1u32)
+    d.draw()
+    d.click_on("Create Tag...")
+    d.draw()
+    d.typing("v2.0")
+    d.keys("enter")
+    let tj = d.asked()
+    assert tj.len() == 1u64
+    assert tj[0u64] == core.Job.CommitAct { hash: "eeee5555eeee5555eeee5555eeee5555eeee5555", action: .CreateTag, name: "v2.0" }
+    d.app.on_done(sid, .Git { note: "Tagged", clear_commit: false }, "/work/demo", .Did(""))
+    let _ = d.asked()
+
+    // Right-click on expanded file -> Copy Relative Path.
+    let .Some(fp) = d.seek("docs/guide.md • M") else { assert false; return }
+    d.tap(fp.0, fp.1, 1u32, 1u32)
+    d.draw()
+    assert d.shows("Copy Path")
+    assert d.shows("Copy Relative Path")
+    d.click_on("Copy Relative Path")
+    assert d.app.toast == "Copied docs/guide.md"
+}
+
+test "graph non-repo and empty repo states" {
+    let d1 = graph_desk(core.RepoStatus { is_repo: false }, [], [])
+    assert d1.shows("Not a git repository.")
+    d1.click_on("Fetch")
+    assert d1.asked().is_empty()
+    assert d1.app.graph.rows.is_empty()
+
+    let d2 = graph_desk(core.RepoStatus { is_repo: true, branch: "main" }, [], [])
+    assert d2.shows("No commits yet.")
+}

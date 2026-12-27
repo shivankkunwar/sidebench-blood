@@ -1,12 +1,638 @@
 /// Explorer: the file tree of the active space.
 namespace sidebench
-@derive(Copy, Eq, Show) pub enum TreeAct { Row(u32), NewFile, NewFolder, Refresh, CollapseAll, Entry }
-pub struct Tree { at: u32 }
-pub fn Tree.new() -> Tree { Tree { at: 0u32 } }
-pub fn view_tree(m: App, mut f: Frame, r: ui.Rect) { let _ = f.text(r.x + 20.0, r.y, r.w, 32.0, "EXPLORER", ink(0xCCCCCC, 11.0)) }
-pub fn App.tree_act(mut m: App, a: TreeAct, clicks: u32) { m.dirty = true }
-pub fn App.key_tree(mut m: App, code: i32, mods: u32) -> bool { false }
+
+@derive(Copy, Eq, Show) pub enum TreeAct {
+    Row(u32),
+    NewFile,
+    NewFolder,
+    Refresh,
+    CollapseAll,
+    Entry,
+    ToggleRoot,
+}
+
+@derive(Copy, Eq, Show) pub enum CreateMode { None, File, Dir }
+
+pub struct SpaceTree {
+    id: u32
+    cwd: str
+    root_open: bool
+    expanded: std.Set<str>
+}
+
+struct DirNode {
+    name: str
+    path: str
+    dirs: Vec<u32>
+    files: Vec<u32>
+}
+
+pub struct TreeRow {
+    name: str
+    path: str
+    is_dir: bool
+    depth: u16
+}
+
+pub struct Tree {
+    at: u32
+    create: CreateMode
+    spaces: Vec<SpaceTree>
+    nodes: Vec<DirNode>
+    rows: Vec<TreeRow>
+    last_active: str
+    cached_space: u32
+}
+
+const TREE_TITLE_H: f32 = 32.0
+const TREE_ROOT_H: f32 = 24.0
+const TREE_CREATE_H: f32 = 34.0
+const TREE_ROW_H: f32 = 22.0
+const TREE_PAD_TOP: f32 = 4.0
+const TREE_PAD_BOT: f32 = 12.0
+
+pub fn Tree.new() -> Tree {
+    Tree {
+        at: 0u32,
+        create: .None,
+        spaces: Vec.new<SpaceTree>(),
+        nodes: Vec.new<DirNode>(),
+        rows: Vec.new<TreeRow>(),
+        last_active: "",
+        cached_space: 0u32,
+    }
+}
+
+fn App.space_tree_ix(mut m: App, sid: u32) -> u64 {
+    let cwd = m.cwd()
+    for i in 0u64..m.tree.spaces.len() {
+        if m.tree.spaces[i].id == sid {
+            if m.tree.spaces[i].cwd != cwd {
+                m.tree.spaces[i].cwd = cwd
+                m.tree.spaces[i].root_open = true
+                m.tree.spaces[i].expanded.clear()
+            }
+            return i
+        }
+    }
+    let ix = m.tree.spaces.len()
+    m.tree.spaces.push(SpaceTree { id: sid, cwd, root_open: true, expanded: std.Set.new<str>() })
+    ix
+}
+
+fn App.find_space_tree(m: App, sid: u32) -> Option<u64> {
+    for i in 0u64..m.tree.spaces.len() {
+        if m.tree.spaces[i].id == sid { return .Some(i) }
+    }
+    .None
+}
+
+fn cmp_dir_name(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = std.num.min(ab.len, bb.len)
+    for i in 0u64..n {
+        let la = lower(ab[i])
+        let lb = lower(bb[i])
+        if la != lb { return la.cmp(lb) }
+    }
+    if ab.len != bb.len { return ab.len.cmp(bb.len) }
+    a.cmp(b)
+}
+
+fn ensure_dir(mut nodes: Vec<DirNode>, mut dir_map: Map<str, u32>, dir_path: str) -> u32 {
+    if dir_map.lookup_str(dir_path) is .Some(idx) { return idx }
+    let cur = 0u32
+    let bytes: [u8] = dir_path
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= bytes.len {
+        if i == bytes.len || bytes[i] == 47u8 {
+            if i > seg_start {
+                let prefix = dir_path[0u64..i]
+                if dir_map.lookup_str(prefix) is .Some(existing) {
+                    cur = existing
+                } else {
+                    let idx = nodes.len().to_u32()
+                    let name = dir_path[seg_start..i].clone()
+                    let full = prefix.clone()
+                    nodes.push(DirNode { name, path: full.clone(), dirs: Vec.new<u32>(), files: Vec.new<u32>() })
+                    dir_map.insert(full, idx)
+                    nodes[cur.to_u64()].dirs.push(idx)
+                    cur = idx
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    cur
+}
+
+fn build_dir_tree(files: [str]) -> Vec<DirNode> {
+    let nodes = Vec.new<DirNode>()
+    nodes.push(DirNode { name: "", path: "", dirs: Vec.new<u32>(), files: Vec.new<u32>() })
+    let dir_map: Map<str, u32> = Map.new()
+    let last_dir = ""
+    let last_idx = 0u32
+    for fi in 0u64..files.len {
+        let rel = files[fi]
+        let slash = rel.rfind("/") ?? rel.len()
+        if slash == rel.len() {
+            nodes[0u64].files.push(fi.to_u32())
+        } else {
+            let dp = rel[0u64..slash]
+            let idx = if !last_dir.is_empty() && dp == last_dir {
+                last_idx
+            } else {
+                let owned = dp.clone()
+                let next = ensure_dir(mut nodes, mut dir_map, owned)
+                last_dir = owned
+                last_idx = next
+                next
+            }
+            nodes[idx.to_u64()].files.push(fi.to_u32())
+        }
+    }
+    for i in 0u64..nodes.len() {
+        if nodes[i].dirs.len() > 1u64 {
+            let kids = std.mem.replace(mut nodes[i].dirs, Vec.new<u32>())
+            kids.sort_by { (a: u32, b: u32) -> Ordering =>
+                cmp_dir_name(nodes[a.to_u64()].name, nodes[b.to_u64()].name)
+            }
+            nodes[i].dirs = move kids
+        }
+    }
+    nodes
+}
+
+fn walk_tree_rows(nodes: [DirNode], files: [str], expanded: std.Set<str>, idx: u32, depth: u16, mut rows: Vec<TreeRow>) {
+    let node = nodes[idx.to_u64()]
+    for d in node.dirs {
+        let dn = nodes[d.to_u64()]
+        rows.push(TreeRow { name: dn.name.clone(), path: dn.path.clone(), is_dir: true, depth })
+        if expanded.contains_str(dn.path) {
+            walk_tree_rows(nodes, files, expanded, d, depth + 1u16, mut rows)
+        }
+    }
+    for fi in node.files {
+        let p = files[fi.to_u64()]
+        let slash = p.rfind("/") ?? p.len()
+        let name = if slash == p.len() { p.clone() } else { p[slash + 1u64..p.len()].clone() }
+        rows.push(TreeRow { name, path: p.clone(), is_dir: false, depth })
+    }
+}
+
+/// Rebuild the cached visible row list from the cached directory tree and open folders.
+fn App.rebuild_tree_rows(mut m: App) {
+    let sid = m.space_id()
+    let st_ix = m.space_tree_ix(sid)
+    m.tree.rows.clear()
+    if !m.tree.spaces[st_ix].root_open || m.tree.nodes.is_empty() {
+        m.tree.at = 0u32
+        return
+    }
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r == m.repos.len() {
+        m.tree.at = 0u32
+        return
+    }
+    if m.repos[r].files is .Some(files) {
+        walk_tree_rows(m.tree.nodes.view_of(), files.view_of(), m.tree.spaces[st_ix].expanded, 0u32, 0u16, mut m.tree.rows)
+    }
+    if m.tree.rows.is_empty() {
+        m.tree.at = 0u32
+    } else if m.tree.at.to_u64() >= m.tree.rows.len() {
+        m.tree.at = (m.tree.rows.len() - 1u64).to_u32()
+    }
+}
+
 /// The list of files of the active space is new.
-pub fn App.files_changed(mut m: App) { m.dirty = true }
-pub fn App.submit_entry(mut m: App) { m.dirty = true }
-pub fn App.cancel_entry(mut m: App) { m.dirty = true }
+pub fn App.files_changed(mut m: App) {
+    let i = 0u64
+    while i < m.tree.spaces.len() {
+        if m.space_ix(m.tree.spaces[i].id) is .None {
+            let _ = m.tree.spaces.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    let sid = m.space_id()
+    let st_ix = m.space_tree_ix(sid)
+    m.tree.cached_space = sid
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r < m.repos.len() && m.repos[r].files is .Some(files) {
+        m.tree.nodes = build_dir_tree(files.view_of())
+    } else {
+        m.tree.nodes.clear()
+    }
+    let active = m.active_path()
+    m.tree.last_active = active.clone()
+    if !active.is_empty() {
+        m.tree.spaces[st_ix].root_open = true
+        let bytes: [u8] = active
+        for k in 0u64..bytes.len {
+            if bytes[k] == 47u8 { let _ = m.tree.spaces[st_ix].expanded.insert(active[0u64..k].clone()) }
+        }
+    }
+    m.rebuild_tree_rows()
+    if !active.is_empty() {
+        for k in 0u64..m.tree.rows.len() {
+            if !m.tree.rows[k].is_dir && m.tree.rows[k].path == active {
+                m.tree.at = k.to_u32()
+                m.scroll_tree_into_view(k)
+                break
+            }
+        }
+    }
+    if m.top is .Quick { m.quick_changed() }
+    m.dirty = true
+}
+
+/// Open every parent folder of the active file when the active file changes.
+pub fn App.reveal_active(mut m: App) {
+    let active = m.active_path()
+    let sid = m.space_id()
+    if active.is_empty() {
+        m.tree.last_active = ""
+        return
+    }
+    if active == m.tree.last_active && m.tree.cached_space == sid { return }
+    m.tree.last_active = active.clone()
+    let st_ix = m.space_tree_ix(sid)
+    let changed = false
+    if !m.tree.spaces[st_ix].root_open {
+        m.tree.spaces[st_ix].root_open = true
+        changed = true
+    }
+    let bytes: [u8] = active
+    for i in 0u64..bytes.len {
+        if bytes[i] == 47u8 {
+            let dir = active[0u64..i]
+            if m.tree.spaces[st_ix].expanded.insert(dir.clone()) {
+                changed = true
+            }
+        }
+    }
+    if changed { m.rebuild_tree_rows() }
+    for i in 0u64..m.tree.rows.len() {
+        if !m.tree.rows[i].is_dir && m.tree.rows[i].path == active {
+            m.tree.at = i.to_u32()
+            m.scroll_tree_into_view(i)
+            break
+        }
+    }
+    m.dirty = true
+}
+
+fn App.tree_list_h(m: App) -> f32 {
+    let head = TREE_TITLE_H + TREE_ROOT_H + (if m.tree.create == .None { 0.0 } else { TREE_CREATE_H })
+    std.f32.max(TREE_ROW_H, m.body_h() - head)
+}
+
+fn App.scroll_tree_into_view(mut m: App, idx: u64) {
+    let top = TREE_PAD_TOP + idx.to_f32() * TREE_ROW_H
+    let bot = top + TREE_ROW_H
+    let view_h = m.tree_list_h()
+    let cur = m.scroll[ScrollId.Tree.ix()]
+    if top < cur {
+        m.scroll_to(.Tree, top)
+    } else if bot > cur + view_h {
+        m.scroll_to(.Tree, bot - view_h)
+    }
+}
+
+fn App.toggle_tree_dir(mut m: App, path: str) {
+    let sid = m.space_id()
+    let st_ix = m.space_tree_ix(sid)
+    if m.tree.spaces[st_ix].expanded.contains_str(path) {
+        let _ = m.tree.spaces[st_ix].expanded.remove(path)
+    } else {
+        let _ = m.tree.spaces[st_ix].expanded.insert(path.clone())
+    }
+    m.rebuild_tree_rows()
+    m.dirty = true
+}
+
+fn App.start_create(mut m: App, mode: CreateMode) {
+    let sid = m.space_id()
+    let st_ix = m.space_tree_ix(sid)
+    if !m.tree.spaces[st_ix].root_open {
+        m.tree.spaces[st_ix].root_open = true
+        m.rebuild_tree_rows()
+    }
+    m.tree.create = mode
+    let hint = if mode == .Dir { "folder/path" } else { "src/new-file.ts" }
+    m.fields[FieldId.NewEntry.ix()] = Field.new(hint)
+    m.focus_on(.Field(.NewEntry))
+    m.dirty = true
+}
+
+pub fn App.submit_entry(mut m: App) {
+    let mode = m.tree.create
+    let rel = m.fields[FieldId.NewEntry.ix()].text().trim().replace("\\", "/")
+    m.tree.create = .None
+    m.fields[FieldId.NewEntry.ix()] = Field.new("File name")
+    if !rel.is_empty() && mode != .None {
+        let is_dir = mode == .Dir
+        m.job(.Create { path: rel.clone(), is_dir }, .Create { rel, is_dir })
+    }
+    m.focus_home()
+    m.dirty = true
+}
+
+pub fn App.cancel_entry(mut m: App) {
+    m.tree.create = .None
+    m.fields[FieldId.NewEntry.ix()] = Field.new("File name")
+    m.dirty = true
+}
+
+pub fn App.tree_act(mut m: App, a: TreeAct, clicks: u32) {
+    match a {
+        .ToggleRoot => {
+            let sid = m.space_id()
+            let st_ix = m.space_tree_ix(sid)
+            m.tree.spaces[st_ix].root_open = !m.tree.spaces[st_ix].root_open
+            m.rebuild_tree_rows()
+            m.dirty = true
+        }
+        .Row(idx) => {
+            let i = idx.to_u64()
+            if i >= m.tree.rows.len() { return }
+            m.tree.at = idx
+            let is_dir = m.tree.rows[i].is_dir
+            let path = m.tree.rows[i].path.clone()
+            if is_dir {
+                m.focus_on(.Tree)
+                m.toggle_tree_dir(path)
+            } else {
+                m.open_tab(path, .File, clicks >= 2u32, 0u32)
+            }
+        }
+        .NewFile => m.start_create(.File),
+        .NewFolder => m.start_create(.Dir),
+        .Refresh => { m.ensure_files(true); m.dirty = true }
+        .CollapseAll => {
+            let sid = m.space_id()
+            let st_ix = m.space_tree_ix(sid)
+            m.tree.spaces[st_ix].expanded.clear()
+            m.rebuild_tree_rows()
+            m.scroll_to(.Tree, 0.0)
+            m.dirty = true
+        }
+        .Entry => m.submit_entry(),
+    }
+}
+
+pub fn App.key_tree(mut m: App, key: i32, mods: u32) -> bool {
+    let _ = mods
+    if key == KEY_ESC {
+        m.focus_home()
+        return true
+    }
+    let n = m.tree.rows.len()
+    if n == 0u64 { return false }
+    let cur = std.num.min(m.tree.at.to_u64(), n - 1u64)
+    match key {
+        KEY_DOWN => {
+            if cur + 1u64 < n {
+                m.tree.at = (cur + 1u64).to_u32()
+                m.scroll_tree_into_view(cur + 1u64)
+                m.dirty = true
+            }
+            true
+        }
+        KEY_UP => {
+            if cur > 0u64 {
+                m.tree.at = (cur - 1u64).to_u32()
+                m.scroll_tree_into_view(cur - 1u64)
+                m.dirty = true
+            }
+            true
+        }
+        KEY_HOME => {
+            m.tree.at = 0u32
+            m.scroll_tree_into_view(0u64)
+            m.dirty = true
+            true
+        }
+        KEY_END => {
+            m.tree.at = (n - 1u64).to_u32()
+            m.scroll_tree_into_view(n - 1u64)
+            m.dirty = true
+            true
+        }
+        KEY_RIGHT => {
+            if m.tree.rows[cur].is_dir {
+                let path = m.tree.rows[cur].path.clone()
+                let sid = m.space_id()
+                let st_ix = m.space_tree_ix(sid)
+                if !m.tree.spaces[st_ix].expanded.contains_str(path) {
+                    m.toggle_tree_dir(path)
+                } else if cur + 1u64 < n && m.tree.rows[cur + 1u64].depth > m.tree.rows[cur].depth {
+                    m.tree.at = (cur + 1u64).to_u32()
+                    m.scroll_tree_into_view(cur + 1u64)
+                    m.dirty = true
+                }
+            }
+            true
+        }
+        KEY_LEFT => {
+            let sid = m.space_id()
+            let st_ix = m.space_tree_ix(sid)
+            if m.tree.rows[cur].is_dir && m.tree.spaces[st_ix].expanded.contains_str(m.tree.rows[cur].path) {
+                let path = m.tree.rows[cur].path.clone()
+                m.toggle_tree_dir(path)
+            } else if m.tree.rows[cur].depth > 0u16 {
+                let want = m.tree.rows[cur].depth - 1u16
+                let i = cur
+                while i > 0u64 {
+                    i -= 1u64
+                    if m.tree.rows[i].is_dir && m.tree.rows[i].depth == want {
+                        m.tree.at = i.to_u32()
+                        m.scroll_tree_into_view(i)
+                        m.dirty = true
+                        break
+                    }
+                }
+            }
+            true
+        }
+        KEY_ENTER => {
+            let is_dir = m.tree.rows[cur].is_dir
+            let path = m.tree.rows[cur].path.clone()
+            if is_dir {
+                m.toggle_tree_dir(path)
+            } else {
+                m.open_tab(path, .File, true, 0u32)
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn git_status_color(kind: u8) -> u32 {
+    if kind == 85u8 || kind == 65u8 { 0x73C991u32 }
+    else if kind == 68u8 { 0xF14C4Cu32 }
+    else { 0xE2C08Du32 }
+}
+
+fn build_git_maps(m: App, sid: u32) -> (Map<str, u8>, std.Set<str>) {
+    let changed: Map<str, u8> = Map.new()
+    let dirty_dirs = std.Set.new<str>()
+    let r = m.repo_ix(sid) ?? m.repos.len()
+    if r == m.repos.len() { return (changed, dirty_dirs) }
+    if m.repos[r].status is .Some(st) {
+        for cf in st.files {
+            let code = if cf.untracked { 85u8 } else if cf.unstaged != 0u8 { cf.unstaged } else if cf.staged != 0u8 { cf.staged } else { 77u8 }
+            changed.insert(cf.path.clone(), code)
+            let bs: [u8] = cf.path
+            for i in 0u64..bs.len {
+                if bs[i] == 47u8 { let _ = dirty_dirs.insert(cf.path[0u64..i].clone()) }
+            }
+        }
+    }
+    (changed, dirty_dirs)
+}
+
+fn exp_icon_btn(mut f: Frame, x: f32, y: f32, code: u32, tip: str, act: TreeAct, bar_hot: bool) {
+    let r = ui.Rect.new(x, y, 20.0, 20.0)
+    let hot = f.spot(r, .Tree(act), tip, .Pointer)
+    if hot { f.round(r, 4.0, rgb(RAISED)) }
+    let color = if hot { rgb(INK) } else { rgb(INK_2, if bar_hot { 1.0 } else { 0.72 }) }
+    f.icon(x, y, 20.0, 20.0, code, 13.0, color)
+}
+
+pub fn view_tree(m: App, mut f: Frame, r: ui.Rect) {
+    let sid = m.space_id()
+    let st_opt = m.find_space_tree(sid)
+    let root_open = match st_opt { .Some(ix) => m.tree.spaces[ix].root_open, .None => true }
+
+    // Title
+    let y = r.y
+    let _ = f.text(r.x + 12.0, y, r.w - 24.0, TREE_TITLE_H, "EXPLORER", ink(INK_2, 10.5, .Semi))
+    y += TREE_TITLE_H
+
+    // Root bar
+    let bar = ui.Rect.new(r.x, y, r.w, TREE_ROOT_H)
+    f.fill(r.x, y, r.w, 1.0, veil(LINE))
+    f.fill(r.x, y + TREE_ROOT_H - 1.0, r.w, 1.0, veil(LINE))
+    let bar_hot = f.over(bar)
+    let space_name = m.lay.spaces[m.six()].name
+    let _ = f.spot(bar, .Tree(.ToggleRoot), space_name, .Pointer)
+    f.icon(r.x + 6.0, y, 12.0, TREE_ROOT_H, if root_open { IC_DOWN } else { IC_RIGHT }, 12.0, rgb(MUTED))
+    let actions_w: f32 = 4.0 * 20.0 + 3.0 * 1.0 + 6.0
+    let name_w = std.f32.max(0.0, r.w - 22.0 - actions_w - 4.0)
+    let _ = f.text(r.x + 22.0, y, name_w, TREE_ROOT_H, std.text.ascii_upper_str(space_name), ink(INK, 10.5, .Semi))
+    let bx = r.x + r.w - 6.0 - 20.0
+    let by = y + 2.0
+    exp_icon_btn(mut f, bx, by, IC_COLLAPSE_ALL, "Collapse Folders", .CollapseAll, bar_hot)
+    bx -= 21.0
+    exp_icon_btn(mut f, bx, by, IC_REFRESH, "Refresh Explorer", .Refresh, bar_hot)
+    bx -= 21.0
+    exp_icon_btn(mut f, bx, by, IC_NEW_FOLDER, "New Folder", .NewFolder, bar_hot)
+    bx -= 21.0
+    exp_icon_btn(mut f, bx, by, IC_NEW_FILE, "New File", .NewFile, bar_hot)
+    y += TREE_ROOT_H
+
+    // Inline create row
+    if m.tree.create != .None {
+        f.fill(r.x, y + TREE_CREATE_H - 1.0, r.w, 1.0, veil(LINE))
+        let add_ink = ink(INK, 11.0)
+        let add_w = f.width("Add", add_ink) + 16.0
+        let inp_w = std.f32.max(40.0, r.w - 16.0 - 4.0 - add_w)
+        let inp_r = ui.Rect.new(r.x + 8.0, y + 6.0, inp_w, 22.0)
+        let look = FieldLook { ink: ink(INK, 11.0, .Mono), bg: CANVAS, edge: 0x2B2B2B, focus: FOCUS, hint: MUTED, radius: 4.0, pad: 6.0, line: 16.0 }
+        f.field(inp_r, m.fields[FieldId.NewEntry.ix()], .NewEntry, m.field_on(.NewEntry), m.blink, look)
+        let btn_r = ui.Rect.new(inp_r.x + inp_r.w + 4.0, y + 6.0, add_w, 22.0)
+        let bhot = f.spot(btn_r, .Tree(.Entry), "Add", .Pointer)
+        f.boxed(btn_r, 4.0, rgb(if bhot { SELECTED } else { RAISED }), veil(LINE))
+        let _ = f.text(btn_r.x, btn_r.y, btn_r.w, btn_r.h, "Add", add_ink.centered())
+        y += TREE_CREATE_H
+    }
+
+    // Scrollable tree rows
+    let list_r = ui.Rect.new(r.x, y, r.w, std.f32.max(0.0, r.y + r.h - y))
+    if !root_open { return }
+    if m.tree.rows.is_empty() {
+        let _ = f.text(r.x + 12.0, list_r.y + 12.0, std.f32.max(0.0, r.w - 24.0), 18.0, "No files indexed yet.", ink(MUTED, 11.5))
+        return
+    }
+    let content_h = TREE_PAD_TOP + m.tree.rows.len().to_f32() * TREE_ROW_H + TREE_PAD_BOT
+    let off = f.scroll(list_r, .Tree, m.scroll[ScrollId.Tree.ix()], content_h)
+    let first = std.f32.floor(std.f32.max(0.0, off - TREE_PAD_TOP) / TREE_ROW_H).to_u64()
+    let last = std.num.min(m.tree.rows.len(), std.f32.ceil(std.f32.max(0.0, off + list_r.h - TREE_PAD_TOP) / TREE_ROW_H).to_u64() + 1u64)
+
+    let (changed, dirty_dirs) = build_git_maps(m, sid)
+    let active_path = m.active_path()
+
+    for i in first..last {
+        let row = m.tree.rows[i]
+        let ry = list_r.y + TREE_PAD_TOP + i.to_f32() * TREE_ROW_H - off
+        let row_r = ui.Rect.new(r.x, ry, r.w, TREE_ROW_H)
+        let hot = f.spot(row_r, .Tree(.Row(i.to_u32())), row.path, .Pointer)
+        let is_active = !row.is_dir && !active_path.is_empty() && row.path == active_path
+        let is_focused = m.focus == .Tree && m.tree.at == i.to_u32()
+
+        if is_active {
+            f.fill(row_r.x, row_r.y, row_r.w, row_r.h, rgb(ACCENT, if hot { 0.28 } else { 0.22 }))
+        } else if hot {
+            f.fill(row_r.x, row_r.y, row_r.w, row_r.h, rgb(RAISED))
+        } else if is_focused {
+            f.fill(row_r.x, row_r.y, row_r.w, row_r.h, rgb(SELECTED))
+        }
+        if is_focused {
+            f.fill(row_r.x, row_r.y, 2.0, row_r.h, rgb(FOCUS))
+        }
+
+        // Indentation guides: left 16px, every 14px
+        let depth = row.depth.to_u64()
+        for d in 0u64..depth {
+            f.fill(r.x + 16.0 + d.to_f32() * 14.0, ry, 1.0, TREE_ROW_H, veil(0.06))
+        }
+
+        let x = r.x + 10.0 + depth.to_f32() * 14.0
+        let is_open = if row.is_dir {
+            match st_opt { .Some(ix) => m.tree.spaces[ix].expanded.contains_str(row.path), .None => false }
+        } else { false }
+
+        if row.is_dir {
+            f.icon(x, ry, 12.0, TREE_ROW_H, if is_open { IC_DOWN } else { IC_RIGHT }, 12.0, rgb(MUTED))
+        }
+        x += 17.0
+
+        let glyph_col = if row.is_dir {
+            if is_open { 0xC09553u32 } else { 0x90A4AEu32 }
+        } else {
+            file_accent(row.name)
+        }
+        f.icon(x, ry, 14.0, TREE_ROW_H, if row.is_dir { IC_FOLDER } else { IC_FILE }, 13.0, rgb(glyph_col))
+        x += 19.0
+
+        let right = r.x + r.w - 10.0
+        let git_kind = if row.is_dir { 0u8 } else { changed.lookup_str(row.path) ?? 0u8 }
+        if !row.is_dir && git_kind != 0u8 {
+            let letter = std.text.from_scalar(git_kind.to_u32())
+            let bi = ink(git_status_color(git_kind), 10.0, .Mono)
+            let bw = f.width(letter, bi)
+            let _ = f.text(right - bw, ry, bw, TREE_ROW_H, letter, bi)
+            right -= bw + 5.0
+        } else if row.is_dir && dirty_dirs.contains_str(row.path) {
+            f.dot(right - 2.5, ry + TREE_ROW_H / 2.0, 5.0, rgb(0xE2C08D))
+            right -= 10.0
+        }
+
+        let name_col = if !row.is_dir && git_kind != 0u8 {
+            git_status_color(git_kind)
+        } else if is_active {
+            0xFFFFFFu32
+        } else if hot || is_focused {
+            INK
+        } else {
+            INK_2
+        }
+        let _ = f.text(x, ry, std.f32.max(0.0, right - x), TREE_ROW_H, row.name, ink(name_col, 12.0))
+    }
+    f.unclip()
+}

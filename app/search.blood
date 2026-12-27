@@ -1,13 +1,326 @@
 /// Search in files.
 namespace sidebench
+
 @derive(Copy, Eq, Show) pub enum SearchAct { Group(u32), Hit(u32), Clear }
-pub struct Search { due: u64 }
-pub fn Search.new() -> Search { Search { due: 0u64 } }
-pub fn view_search(m: App, mut f: Frame, r: ui.Rect) { let _ = f.text(r.x + 20.0, r.y, r.w, 32.0, "SEARCH", ink(0xCCCCCC, 11.0)) }
-pub fn App.search_act(mut m: App, a: SearchAct) { m.dirty = true }
-pub fn App.search_changed(mut m: App) { m.dirty = true }
-pub fn App.search_tick(mut m: App) {}
+
+pub struct SearchGroup {
+    path: str
+    name: str
+    dir: str
+    hit_indices: Vec<u32>
+}
+
+@derive(Copy, Eq, Show) pub enum SearchRow { Group(u32), Hit(u32) }
+
+pub struct Search {
+    due: u64
+    seq: u32
+    loading: bool
+    hits: Vec<core.SearchHit>
+    groups: Vec<SearchGroup>
+    collapsed: std.Set<str>
+    rows: Vec<SearchRow>
+}
+
+const SEARCH_DEBOUNCE_NS: u64 = 120_000_000
+const SEARCH_LIMIT: u64 = 200
+const SEARCH_TITLE_H: f32 = 32.0
+const SEARCH_ROW_H: f32 = 22.0
+
+pub fn Search.new() -> Search {
+    Search {
+        due: 0u64,
+        seq: 0u32,
+        loading: false,
+        hits: Vec.new<core.SearchHit>(),
+        groups: Vec.new<SearchGroup>(),
+        collapsed: std.Set.new<str>(),
+        rows: Vec.new<SearchRow>(),
+    }
+}
+
+fn Search.rebuild_groups(mut s: Search) {
+    s.groups.clear()
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0u64..s.hits.len() {
+        let p = s.hits[i].path
+        if by_path.lookup_str(p) is .Some(gi) {
+            s.groups[gi].hit_indices.push(i.to_u32())
+        } else {
+            let gi = s.groups.len()
+            let slash = p.rfind("/") ?? p.len()
+            let name = if slash == p.len() { p.clone() } else { p[slash + 1u64..p.len()].clone() }
+            let dir = if slash == p.len() { "" } else { p[0u64..slash].clone() }
+            let indices = Vec.new<u32>()
+            indices.push(i.to_u32())
+            s.groups.push(SearchGroup { path: p.clone(), name, dir, hit_indices: move indices })
+            by_path.insert(p.clone(), gi)
+        }
+    }
+    s.rebuild_rows()
+}
+
+fn Search.rebuild_rows(mut s: Search) {
+    s.rows.clear()
+    for gi in 0u64..s.groups.len() {
+        s.rows.push(.Group(gi.to_u32()))
+        if !s.collapsed.contains_str(s.groups[gi].path) {
+            for hi in s.groups[gi].hit_indices {
+                s.rows.push(.Hit(hi))
+            }
+        }
+    }
+}
+
+fn App.run_search(mut m: App, trimmed: str) {
+    m.search.seq += 1u32
+    let seq = m.search.seq
+    m.search.loading = true
+    m.dirty = true
+    m.job(.Search { seq }, .Search { query: trimmed.clone(), limit: SEARCH_LIMIT })
+}
+
+pub fn App.search_changed(mut m: App) {
+    let trimmed = m.fields[FieldId.Search.ix()].text().trim().clone()
+    if trimmed.is_empty() {
+        m.search.seq += 1u32
+        m.search.due = 0u64
+        m.search.loading = false
+        m.search.hits.clear()
+        m.search.groups.clear()
+        m.search.rows.clear()
+        m.scroll_to(.Hits, 0.0)
+        m.dirty = true
+        return
+    }
+    m.search.due = m.now + SEARCH_DEBOUNCE_NS
+    m.dirty = true
+}
+
+pub fn App.search_tick(mut m: App) {
+    if m.search.due == 0u64 || m.now < m.search.due { return }
+    m.search.due = 0u64
+    let trimmed = m.fields[FieldId.Search.ix()].text().trim().clone()
+    if !trimmed.is_empty() { m.run_search(trimmed) }
+}
+
 pub fn App.search_deadline(m: App) -> u64 { m.search.due }
-pub fn App.on_hits(mut m: App, seq: u32, move done: core.Done) { m.dirty = true }
+
+pub fn App.on_hits(mut m: App, seq: u32, move done: core.Done) {
+    if seq != m.search.seq { return }
+    m.search.loading = false
+    match move done {
+        .Hits { hits, .. } => {
+            if hits.len() > SEARCH_LIMIT { hits.truncate(SEARCH_LIMIT) }
+            m.search.hits = move hits
+            m.search.rebuild_groups()
+        }
+        _ => {
+            m.search.hits.clear()
+            m.search.groups.clear()
+            m.search.rows.clear()
+        }
+    }
+    m.dirty = true
+}
+
 /// The active space or its folder changed: search again there.
-pub fn App.search_again(mut m: App) {}
+pub fn App.search_again(mut m: App) {
+    m.search.due = 0u64
+    m.search.collapsed.clear()
+    m.scroll_to(.Hits, 0.0)
+    let trimmed = m.fields[FieldId.Search.ix()].text().trim().clone()
+    if !trimmed.is_empty() {
+        m.run_search(trimmed)
+    } else {
+        m.search.seq += 1u32
+        m.search.loading = false
+        m.search.hits.clear()
+        m.search.groups.clear()
+        m.search.rows.clear()
+        m.dirty = true
+    }
+}
+
+pub fn App.search_act(mut m: App, a: SearchAct) {
+    match a {
+        .Clear => {
+            m.fields[FieldId.Search.ix()] = Field.new("Search in files...")
+            m.search_changed()
+            m.focus_on(.Field(.Search))
+        }
+        .Group(gi) => {
+            let i = gi.to_u64()
+            if i >= m.search.groups.len() { return }
+            let path = m.search.groups[i].path.clone()
+            if m.search.collapsed.contains_str(path) {
+                let _ = m.search.collapsed.remove(path)
+            } else {
+                let _ = m.search.collapsed.insert(path)
+            }
+            m.search.rebuild_rows()
+            m.dirty = true
+        }
+        .Hit(hi) => {
+            let i = hi.to_u64()
+            if i >= m.search.hits.len() { return }
+            let path = m.search.hits[i].path.clone()
+            let line = m.search.hits[i].line
+            m.open_tab(path, .File, true, line)
+        }
+    }
+}
+
+/// Byte ranges of case-insensitive literal matches of `needle` in `text`.
+pub fn search_match_ranges(text: str, needle: str) -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    let tb: [u8] = text
+    let nb_raw: [u8] = needle
+    let nn = nb_raw.len
+    if nn == 0u64 || nn > tb.len { return out }
+    let nb = Vec.with_capacity<u8>(nn)
+    for k in 0u64..nn { nb.push(lower(nb_raw[k])) }
+    let first = nb[0u64]
+    let i = 0u64
+    let limit = tb.len - nn + 1u64
+    while i < limit {
+        // Only match on UTF-8 character boundaries so slicing `text` never splits a code point.
+        let boundary_ok = (tb[i] & 0xC0u8) != 0x80u8 && (i + nn == tb.len || (tb[i + nn] & 0xC0u8) != 0x80u8)
+        if boundary_ok && lower(tb[i]) == first {
+            let j = 1u64
+            while j < nn && lower(tb[i + j]) == nb[j] { j += 1u64 }
+            if j == nn {
+                out.push((i, i + nn))
+                i += nn
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn draw_hit_preview(mut f: Frame, x: f32, y: f32, w: f32, h: f32, preview: str, needle: str, hot: bool) {
+    if w <= 0.0 || preview.is_empty() { return }
+    let plain_ink = ink(if hot { INK } else { INK_2 }, 11.0, .Mono)
+    let hit_ink = ink(0xFFFFFF, 11.0, .Mono)
+    let ranges = search_match_ranges(preview, needle)
+    if ranges.is_empty() {
+        let _ = f.text(x, y, w, h, preview, plain_ink)
+        return
+    }
+    f.clip(ui.Rect.new(x - 1.0, y, w + 2.0, h))
+    let cx = x
+    let pos = 0u64
+    let end_x = x + w
+    for rg in ranges {
+        if cx >= end_x { break }
+        if rg.0 > pos {
+            let seg = preview[pos..rg.0]
+            let sw = f.width(seg, plain_ink)
+            let _ = f.text(cx, y, sw + 4.0, h, seg, plain_ink)
+            cx += sw
+        }
+        if cx >= end_x { break }
+        let mseg = preview[rg.0..rg.1]
+        let mw = f.width(mseg, hit_ink)
+        f.boxed(ui.Rect.new(cx - 1.0, y + 3.0, mw + 2.0, h - 6.0), 2.0, rgb(MATCH, 0.36), rgb(MATCH, 0.65))
+        let _ = f.text(cx, y, mw + 4.0, h, mseg, hit_ink)
+        cx += mw
+        pos = rg.1
+    }
+    if pos < preview.len() && cx < end_x {
+        let tail = preview[pos..preview.len()]
+        let _ = f.text(cx, y, std.f32.max(0.0, end_x - cx), h, tail, plain_ink)
+    }
+    f.unclip()
+}
+
+pub fn view_search(m: App, mut f: Frame, r: ui.Rect) {
+    let y = r.y
+    let _ = f.text(r.x + 12.0, y, r.w - 24.0, SEARCH_TITLE_H, "SEARCH", ink(INK_2, 10.5, .Semi))
+    y += SEARCH_TITLE_H
+
+    // Input box + clear button
+    let raw_q = m.fields[FieldId.Search.ix()].text()
+    let trimmed = raw_q.trim()
+    let inp_r = ui.Rect.new(r.x + 10.0, y, std.f32.max(40.0, r.w - 20.0), 26.0)
+    let look = FieldLook { ink: ink(INK, 12.0), bg: CANVAS, edge: 0x2B2B2B, focus: FOCUS, hint: MUTED, radius: 4.0, pad: 6.0, line: 18.0 }
+    f.field(inp_r, m.fields[FieldId.Search.ix()], .Search, m.field_on(.Search), m.blink, look)
+    if !raw_q.is_empty() {
+        let cb_r = ui.Rect.new(inp_r.x + inp_r.w - 22.0, y + 3.0, 18.0, 20.0)
+        f.lift()
+        let chot = f.spot(cb_r, .Search(.Clear), "Clear search", .Pointer)
+        f.fill(cb_r.x, cb_r.y, cb_r.w, cb_r.h, rgb(CANVAS))
+        let _ = f.text(cb_r.x, cb_r.y, cb_r.w, cb_r.h, "×", ink(if chot { INK } else { MUTED }, 13.0).centered())
+    }
+    y += 34.0
+
+    // Summary line
+    if !trimmed.is_empty() {
+        let summary = if m.search.loading {
+            "Searching…"
+        } else {
+            "${m.search.hits.len()} results in ${m.search.groups.len()} files"
+        }
+        let _ = f.text(r.x + 10.0, y, std.f32.max(0.0, r.w - 20.0), 16.0, summary, ink(MUTED, 10.5, .Mono))
+        y += 20.0
+    }
+
+    // Results list
+    let list_r = ui.Rect.new(r.x, y, r.w, std.f32.max(0.0, r.y + r.h - y))
+    if !trimmed.is_empty() && !m.search.loading && m.search.hits.is_empty() {
+        let _ = f.text(r.x + 12.0, list_r.y + 12.0, std.f32.max(0.0, r.w - 24.0), 18.0, "No results found.", ink(MUTED, 11.5))
+        return
+    }
+    if m.search.rows.is_empty() { return }
+
+    let content_h = m.search.rows.len().to_f32() * SEARCH_ROW_H + 12.0
+    let off = f.scroll(list_r, .Hits, m.scroll[ScrollId.Hits.ix()], content_h)
+    let first = std.f32.floor(std.f32.max(0.0, off) / SEARCH_ROW_H).to_u64()
+    let last = std.num.min(m.search.rows.len(), std.f32.ceil(std.f32.max(0.0, off + list_r.h) / SEARCH_ROW_H).to_u64() + 1u64)
+
+    for i in first..last {
+        let ry = list_r.y + i.to_f32() * SEARCH_ROW_H - off
+        let row_r = ui.Rect.new(r.x, ry, r.w, SEARCH_ROW_H)
+        match m.search.rows[i] {
+            .Group(gi) => {
+                let g = m.search.groups[gi.to_u64()]
+                let open = !m.search.collapsed.contains_str(g.path)
+                let hot = f.spot(row_r, .Search(.Group(gi)), g.path, .Pointer)
+                if hot { f.fill(row_r.x, row_r.y, row_r.w, row_r.h, rgb(RAISED)) }
+                f.icon(r.x + 8.0, ry, 11.0, SEARCH_ROW_H, if open { IC_DOWN } else { IC_RIGHT }, 11.0, rgb(MUTED))
+
+                // Count pill on right
+                let right = r.x + r.w - 8.0
+                let cnt = "${g.hit_indices.len()}"
+                let ci = ink(INK_2, 10.0, .Mono)
+                let cw = std.f32.max(16.0, f.width(cnt, ci) + 10.0)
+                f.round(ui.Rect.new(right - cw, ry + 3.5, cw, 15.0), 7.5, rgb(HOVER))
+                let _ = f.text(right - cw, ry + 3.5, cw, 15.0, cnt, ci.centered())
+                right -= cw + 5.0
+
+                // Basename and optional folder path
+                let x = r.x + 24.0
+                let ni = ink(INK, 11.5, .Semi)
+                let nw = f.text(x, ry, std.f32.max(0.0, right - x), SEARCH_ROW_H, g.name, ni)
+                if !g.dir.is_empty() {
+                    let dx = x + nw + 5.0
+                    if dx + 12.0 < right {
+                        let _ = f.text(dx, ry, right - dx, SEARCH_ROW_H, g.dir, ink(MUTED, 10.5))
+                    }
+                }
+            }
+            .Hit(hi) => {
+                let hit = m.search.hits[hi.to_u64()]
+                let hot = f.spot(row_r, .Search(.Hit(hi)), "${hit.path}:${hit.line}", .Pointer)
+                if hot { f.fill(row_r.x, row_r.y, row_r.w, row_r.h, rgb(RAISED)) }
+                let _ = f.text(r.x + 22.0, ry, 28.0, SEARCH_ROW_H, "${hit.line}", ink(MUTED, 10.0, .Mono).right())
+                let px = r.x + 58.0
+                let pw = std.f32.max(0.0, r.x + r.w - 10.0 - px)
+                draw_hit_preview(mut f, px, ry, pw, SEARCH_ROW_H, hit.preview, trimmed, hot)
+            }
+        }
+    }
+    f.unclip()
+}

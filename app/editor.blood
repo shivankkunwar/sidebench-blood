@@ -1,28 +1,574 @@
-/// The code and diff editor.
+/// The code and diff editor: what it knows and how it answers keys and the pointer.
+/// `editor_layout.blood` works out what is visible, `editor_view.blood` draws it.
 namespace sidebench
+
 @derive(Copy, Eq, Show) pub enum EdAct {
     Prev, Next, Collapse, Layout, StageHunk, OpenFile, Minimap, KeepMine, LoadDisk,
-    Text { left: bool }, Gutter(u32), Revert(u32), Unfold(u32), Map,
-    FindPrev, FindNext, FindCase, FindWord, FindOne, FindAll, FindClose,
+    /// The code itself. `left` = the original side of a diff.
+    Text { left: bool },
+    /// Fold or unfold at a line.
+    Fold(u32),
+    Revert(u32),
+    /// Show the unchanged lines hidden above this line.
+    Unfold(u32),
+    Map,
+    Suggest(u32),
+    FindPrev, FindNext, FindCase, FindWord, FindRegex, FindOne, FindAll, FindClose,
 }
-pub struct EdView { inline: bool, collapse: bool, minimap: bool }
-pub fn EdView.new() -> EdView { EdView { inline: false, collapse: false, minimap: true } }
-pub struct Ed { right: code.Buffer, hash: str, crlf: bool, bom: bool, readonly: bool }
-pub fn view_editor(m: App, mut f: Frame, r: ui.Rect) {}
-pub fn App.in_conflict(m: App) -> bool { false }
-fn App.keep_scroll(mut m: App) {}
-fn App.restore_scroll(mut m: App) {}
-fn App.jump_to_line(mut m: App, b: u64, t: u64) {}
-fn App.put_text(mut m: App, b: u64, t: u64, move left: Option<str>, move doc: Option<core.Doc>, right: str) {}
-fn App.set_conflict(mut m: App, b: u64, t: u64, move c: Option<(str, str)>) {}
-fn App.saved_text(mut m: App, b: u64, t: u64, move text: str, move hash: str, formatted: bool) {}
-fn App.on_staged(mut m: App, sid: u32, uid: u32, text: str) {}
-fn App.type_in_editor(mut m: App, s: str) {}
-fn App.key_editor(mut m: App, code: i32, mods: u32) -> bool { false }
-fn App.ed_act(mut m: App, a: EdAct) {}
-fn Desk.press_editor(mut d: Desk, a: EdAct, mods: u32) {}
-fn Desk.drag_editor(mut d: Desk) {}
-fn App.find_changed(mut m: App) {}
-fn App.find_step(mut m: App, back: bool) {}
-fn App.replace_step(mut m: App) {}
-fn App.close_find(mut m: App) {}
+
+const WORDS_DELAY: u64 = 100_000_000
+const WORDS_REST: u64 = 75_000_000
+
+/// Settings and passing things shared by all tabs.
+pub struct EdView {
+    inline: bool
+    collapse: bool
+    minimap: bool
+    finding: bool
+    case: bool
+    word: bool
+    regex: bool
+    /// All matches, and which one is selected (from 1, 0 = none).
+    total: u32
+    nth: u32
+    counted: Option<(u32, u64, str)>
+    words: Vec<str>
+    word_at: u32
+    /// When the list of words may show, and when Enter may take one: a fast typist never meets it.
+    words_at: u64
+    /// The tab whose scroll position is in `App.scroll`.
+    shown: u32
+    /// What a double or triple click selected; dragging grows it.
+    grab: code.Sel
+    /// Corner of a rectangular selection: line and cell.
+    corner: Option<(u32, f32)>
+    /// Scrolling while the pointer is held above or below the text.
+    pull: f32
+    pull_at: u64
+}
+
+pub fn EdView.new() -> EdView {
+    let p = code.Pos { line: 0u32, col: 0u32 }
+    EdView {
+        inline: false, collapse: false, minimap: true, finding: false, case: false, word: false, regex: false, total: 0u32, nth: 0u32, counted: .None,
+        words: Vec.new<str>(), word_at: 0u32, words_at: 0u64, shown: 0u32, grab: code.Sel { anchor: p, head: p }, corner: .None, pull: 0.0, pull_at: 0u64,
+    }
+}
+
+/// The text of one tab.
+pub struct Ed {
+    right: code.Buffer
+    left: code.Buffer
+    /// A diff, with `left` as the original.
+    two: bool
+    /// The text as it is on disk.
+    clean: str
+    hash: str
+    crlf: bool
+    bom: bool
+    readonly: bool
+    path: str
+    /// Prose wraps, as in VS Code.
+    prose: bool
+    tone_r: code.Highlighter
+    tone_l: code.Highlighter
+    diff: code.Diff
+    rows: Vec<code.Row>
+    /// Top of every row, and the bottom of the last.
+    tops: Vec<f32>
+    /// Unchanged regions the user opened (their first line on the right).
+    opened: Vec<u32>
+    /// Folded code: first line, last hidden line.
+    folds: Vec<(u32, u32)>
+    folds_gen: u32
+    /// What `rows` was made for.
+    built: Option<Built>
+    gen: u32
+    conflict: Option<(str, str)>
+    /// The original side has the keyboard.
+    on_left: bool
+    keep: (f32, f32, f32)
+    wide: f32
+    wide_left: f32
+    /// Scroll so that the caret shows: 0 no, 1 just enough, 2 to the middle.
+    reveal: u8
+    saving: u64
+    // ---- what the next frame draws ----
+    vis: Vec<Vis>
+    spans: Vec<code.Span>
+    marks_l: Vec<code.TextRange>
+    marks_r: Vec<code.TextRange>
+    marks_for: (u32, u64, u64)
+    hits: Vec<code.Hit>
+    same: Vec<code.Hit>
+    pair: Option<(code.Pos, code.Pos)>
+    map: Vec<Dash>
+    map_for: (u32, u32, u32)
+}
+
+@derive(Copy, Eq) pub struct Built { r: u64, l: u64, inline: bool, collapse: bool, cells: u32, folds: u32 }
+
+fn Ed.new(path: str, two: bool) -> Ed {
+    Ed {
+        right: code.Buffer.new(""), left: code.Buffer.new(""), two, clean: "", hash: "", crlf: false, bom: false, readonly: false, path: path.clone(),
+        prose: is_prose(path), tone_r: code.Highlighter.new(path), tone_l: code.Highlighter.new(path), diff: code.Diff { chunks: Vec.new<code.Chunk>() },
+        rows: Vec.new<code.Row>(), tops: Vec.new<f32>(), opened: Vec.new<u32>(), folds: Vec.new<(u32, u32)>(), folds_gen: 0u32, built: .None, gen: 0u32,
+        conflict: .None, on_left: false, keep: (0.0, 0.0, 0.0), wide: 0.0, wide_left: 0.0, reveal: 0u8, saving: 0u64, vis: Vec.new<Vis>(),
+        spans: Vec.new<code.Span>(), marks_l: Vec.new<code.TextRange>(), marks_r: Vec.new<code.TextRange>(), marks_for: (std.u32.MAX, 0u64, 0u64),
+        hits: Vec.new<code.Hit>(), same: Vec.new<code.Hit>(), pair: .None, map: Vec.new<Dash>(), map_for: (std.u32.MAX, 0u32, 0u32),
+    }
+}
+
+fn is_prose(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    for e in [".md", ".markdown", ".mdx", ".txt", ".rst"] { if p.ends_with(e) { return true } }
+    false
+}
+
+/// Take the editor of the active tab to work on it; `put_ed` brings it back.
+fn App.take_ed(mut m: App) -> Option<Ed> {
+    let (b, t) = m.find_tab(m.active_tab() ?? 0u32) ?? return .None
+    std.mem.replace(mut m.benches[b].tabs[t].ed, .None)
+}
+fn App.put_ed(mut m: App, move ed: Ed) {
+    if m.find_tab(m.active_tab() ?? 0u32) is .Some((b, t)) { m.benches[b].tabs[t].ed = .Some(move ed) }
+}
+
+// ---- text coming in ----
+
+fn App.jump_to_line(mut m: App, b: u64, t: u64) {
+    let line = m.benches[b].tabs[t].line
+    if line == 0u32 { return }
+    let .Some(ed) = std.mem.replace(mut m.benches[b].tabs[t].ed, .None) else { return }
+    m.benches[b].tabs[t].line = 0u32
+    ed.unhide(line - 1u32)
+    let p = ed.right.clamp(code.Pos { line: line - 1u32, col: 0u32 })
+    ed.right.set_sel(code.Sel { anchor: p, head: p })
+    ed.on_left = false
+    ed.reveal = 2u8
+    m.benches[b].tabs[t].ed = .Some(move ed)
+    m.dirty = true
+}
+
+/// Fresh text for a tab. Text that did not change keeps its caret, folds and undo history.
+fn App.put_text(mut m: App, b: u64, t: u64, move left: Option<str>, move doc: Option<core.Doc>, right: str) {
+    let mode = m.benches[b].tabs[t].mode
+    let ed = match std.mem.replace(mut m.benches[b].tabs[t].ed, .None) { .Some(e) => e, .None => Ed.new(m.benches[b].tabs[t].path, mode != .File) }
+    let gone = doc is .None
+    let text = match doc { .Some(d) => d.text.clone(), .None => right.clone() }
+    if !ed.right.equals(text) || ed.right.line_count() == 0u32 { ed.right.replace_all(text) }
+    if left is .Some(l) { if !ed.left.equals(l) { ed.left.replace_all(l) } }
+    ed.clean = text
+    ed.readonly = mode == .Staged || mode == .Commit || gone
+    if doc is .Some(d) { ed.hash = d.hash.clone(); ed.crlf = d.crlf; ed.bom = d.has_bom; ed.readonly = ed.readonly || d.readonly }
+    ed.conflict = .None
+    m.benches[b].tabs[t].ed = .Some(move ed)
+    m.dirty = true
+}
+
+fn App.set_conflict(mut m: App, b: u64, t: u64, move c: Option<(str, str)>) {
+    let .Some(ed) = std.mem.replace(mut m.benches[b].tabs[t].ed, .None) else { return }
+    ed.conflict = move c
+    m.benches[b].tabs[t].ed = .Some(move ed)
+    m.dirty = true
+}
+
+pub fn App.in_conflict(m: App) -> bool {
+    let (b, t) = m.find_tab(m.active_tab() ?? 0u32) ?? return false
+    if m.benches[b].tabs[t].ed is .Some(e) { e.conflict is .Some(_) } else { false }
+}
+
+/// The file is on disk now, perhaps formatted. Typing during the save is kept.
+fn App.saved_text(mut m: App, b: u64, t: u64, move text: str, move hash: str, formatted: bool) {
+    let .Some(ed) = std.mem.replace(mut m.benches[b].tabs[t].ed, .None) else { return }
+    if ed.right.rev() == ed.saving && !ed.right.equals(text) {
+        let at = ed.right.main().head
+        ed.right.replace_all(text)
+        let p = ed.right.clamp(at)
+        ed.right.set_sel(code.Sel { anchor: p, head: p })
+    }
+    m.benches[b].tabs[t].dirty = !ed.right.equals(text)
+    ed.clean = move text
+    ed.hash = move hash
+    m.benches[b].tabs[t].ed = .Some(move ed)
+    m.dirty = true
+}
+
+/// One change went into the index: it is part of the original side now.
+fn App.on_staged(mut m: App, sid: u32, uid: u32, text: str) {
+    let (b, t) = m.find_tab(uid) ?? return
+    let .Some(ed) = std.mem.replace(mut m.benches[b].tabs[t].ed, .None) else { return }
+    ed.left.replace_all(text)
+    m.benches[b].tabs[t].ed = .Some(move ed)
+    m.dirty = true
+}
+
+// ---- edits ----
+
+/// After an edit: unsaved mark, pinned tab, caret in view.
+fn App.edited(mut m: App, move ed: Ed) {
+    let (b, t) = m.find_tab(m.active_tab() ?? 0u32) ?? return
+    m.benches[b].tabs[t].dirty = !ed.right.equals(ed.clean)
+    m.benches[b].tabs[t].preview = false
+    ed.reveal = 1u8
+    m.benches[b].tabs[t].ed = .Some(move ed)
+    m.awake()
+}
+
+/// Show the caret and redraw.
+fn App.awake(mut m: App) { m.blink = true; m.blink_at = m.now + BLINK_NS; m.dirty = true }
+
+fn App.type_in_editor(mut m: App, s: str) {
+    let .Some(ed) = m.take_ed() else { return }
+    if ed.readonly || ed.on_left { m.put_ed(move ed); return }
+    code.insert(mut ed.right, s, m.now / NS_MS)
+    let one = s.len() <= 4u64 && ed.right.sels().len == 1u64
+    let open = !m.ed_view.words.is_empty()
+    m.ed_view.words = if one && word_char(s) { code.word_completions(ed.right, ed.path, 40u64) } else { Vec.new<str>() }
+    m.ed_view.word_at = 0u32
+    if !open || m.now < m.ed_view.words_at { m.ed_view.words_at = m.now + WORDS_DELAY }
+    m.edited(move ed)
+}
+
+fn word_char(s: str) -> bool {
+    for i in 0u64..s.len() { let b = s.byte(i); if !(digit(b) || b == 95u8 || b >= 128u8 || (lower(b) >= 97u8 && lower(b) <= 122u8)) { return false } }
+    !s.is_empty()
+}
+
+fn App.accept_word(mut m: App, ix: u32) {
+    if ix.to_u64() >= m.ed_view.words.len() { return }
+    let w = m.ed_view.words[ix.to_u64()].clone()
+    m.ed_view.words.clear()
+    let .Some(ed) = m.take_ed() else { return }
+    code.apply_completion(mut ed.right, w)
+    m.edited(move ed)
+}
+
+/// Keys in the editor. True when the key was used.
+fn App.key_editor(mut m: App, key: i32, mods: u32) -> bool {
+    let main = (mods & 1u32) != 0u32
+    let shift = (mods & 2u32) != 0u32
+    let alt = (mods & 4u32) != 0u32
+    let k = if key >= 65i32 && key <= 90i32 { key + 32i32 } else { key }
+    if !m.ed_view.words.is_empty() && m.now < m.ed_view.words_at + WORDS_REST { m.ed_view.words.clear() }
+    if !m.ed_view.words.is_empty() {
+        let n = m.ed_view.words.len().to_u32()
+        let at = m.ed_view.word_at
+        if key == KEY_ESC { m.ed_view.words.clear(); m.dirty = true; return true }
+        if key == KEY_ENTER || key == KEY_TAB { m.accept_word(at); return true }
+        if (key == KEY_DOWN || key == KEY_UP) && mods == 0u32 { m.ed_view.word_at = if key == KEY_DOWN { (at + 1u32) % n } else { (at + n - 1u32) % n }; m.dirty = true; return true }
+        m.ed_view.words.clear()
+    }
+    if key == KEY_F5 && alt { m.ed_act(if shift { .Prev } else { .Next }); return true }
+    if key == KEY_F3 || (main && !alt && k == 103i32) { m.find_step(shift); return true }
+    if main && !alt && !shift && k == 102i32 { m.open_find(false); return true }
+    if !m.mac && main && !alt && !shift && k == 104i32 { m.open_find(true); return true }
+    if key == KEY_ESC && m.ed_view.finding { m.close_find(); return true }
+    if main && alt && k == 103i32 { m.prompt("Go to line", "Type a line number", .Line); return true }
+    if main && !alt && !shift && k == 118i32 { m.out.push(.Paste); return true }
+    let .Some(ed) = m.take_ed() else { return false }
+    if main && !alt && !shift && (k == 99i32 || k == 120i32) {
+        let can = k == 120i32 && !ed.readonly && !ed.on_left
+        let s = if can { code.cut(mut ed.right) } else if ed.on_left { ed.left.selected_text() } else { ed.right.selected_text() }
+        m.out.push(.Clip(s))
+        if can { m.edited(move ed) } else { m.put_ed(move ed) }
+        return true
+    }
+    if ed.go_key(key, k, mods, m.mac, m.page_lines()) {
+        ed.reveal = 1u8
+        m.put_ed(move ed)
+        m.awake()
+        return true
+    }
+    if ed.on_left || ed.readonly { m.put_ed(move ed); return false }
+    if main && !alt && k == 32i32 {
+        m.ed_view.words = code.word_completions(ed.right, ed.path, 40u64)
+        m.ed_view.word_at = 0u32
+        m.ed_view.words_at = m.now
+        m.put_ed(move ed)
+        m.dirty = true
+        return true
+    }
+    if !ed.edit_key(key, k, mods, m.mac, m.now / NS_MS) { m.put_ed(move ed); return false }
+    m.edited(move ed)
+    true
+}
+
+/// Keys that move the caret, select or fold. Works on the side that has the keyboard.
+fn Ed.go_key(mut e: Ed, key: i32, k: i32, mods: u32, mac: bool, page: u32) -> bool {
+    let main = (mods & 1u32) != 0u32
+    let shift = (mods & 2u32) != 0u32
+    let alt = (mods & 4u32) != 0u32
+    let word = if mac { alt } else { main }
+    if main && alt && (key == KEY_UP || key == KEY_DOWN) { return e.add_caret(key == KEY_DOWN) }
+    if alt && !word && (key == KEY_UP || key == KEY_DOWN) { return false }
+    let go = match key {
+        KEY_LEFT => Option<code.Move>.Some(if mac && main { code.Move.LineStart } else if word { .WordLeft } else { .Left }),
+        KEY_RIGHT => Option<code.Move>.Some(if mac && main { code.Move.LineEnd } else if word { .WordRight } else { .Right }),
+        KEY_UP => Option<code.Move>.Some(if mac && main { code.Move.DocStart } else { .Up }),
+        KEY_DOWN => Option<code.Move>.Some(if mac && main { code.Move.DocEnd } else { .Down }),
+        KEY_HOME => Option<code.Move>.Some(if main { code.Move.DocStart } else { .LineStart }),
+        KEY_END => Option<code.Move>.Some(if main { code.Move.DocEnd } else { .LineEnd }),
+        KEY_PGUP => Option<code.Move>.Some(code.Move.PageUp { lines: page }),
+        KEY_PGDN => Option<code.Move>.Some(code.Move.PageDown { lines: page }),
+        _ => if main && shift && (k == 92i32 || k == 124i32) { Option<code.Move>.Some(code.Move.MatchingBracket) } else { Option<code.Move>.None },
+    }
+    if go is .Some(g) {
+        if key == KEY_UP || key == KEY_DOWN { if e.prose && (g is .Up | .Down) && e.step_wrapped(key == KEY_DOWN, shift) { return true } }
+        if e.on_left { code.move_caret(mut e.left, g, shift) } else { code.move_caret(mut e.right, g, shift); e.leave_hidden(g is .Down | .Right | .WordRight | .PageDown { .. }, shift) }
+        return true
+    }
+    if key == KEY_ESC {
+        if e.on_left { return false }
+        let one = e.right.main()
+        if e.right.sels().len < 2u64 && one.is_empty() { return false }
+        e.right.set_sel(if e.right.sels().len > 1u64 { one } else { code.Sel { anchor: one.head, head: one.head } })
+        return true
+    }
+    if main && !alt && !shift && k == 97i32 { if e.on_left { code.select_all(mut e.left) } else { code.select_all(mut e.right) }; return true }
+    if e.on_left { return false }
+    if main && !alt && !shift && k == 100i32 { code.select_next_occurrence(mut e.right); return true }
+    if main && !alt && !shift && k == 108i32 { code.select_line_at(mut e.right, e.right.main().head.line); return true }
+    if main && shift && !alt && k == 108i32 { return e.select_every() }
+    if main && !alt && !shift && k == 105i32 { return e.select_around() }
+    // Folding: Ctrl+Shift+[ and ], all with Ctrl+Alt.
+    let open = k == 91i32 || k == 123i32
+    let shut = k == 93i32 || k == 125i32
+    if main && shift && !alt && (open || shut) { let l = e.right.main().head.line; return if open { e.fold(l) } else { e.unfold(l) } }
+    if main && alt && (open || shut) { if open { e.fold_all() } else { e.folds.clear(); e.folds_gen += 1u32 }; return true }
+    false
+}
+
+/// Keys that change the text.
+fn Ed.edit_key(mut e: Ed, key: i32, k: i32, mods: u32, mac: bool, now: u64) -> bool {
+    let main = (mods & 1u32) != 0u32
+    let shift = (mods & 2u32) != 0u32
+    let alt = (mods & 4u32) != 0u32
+    let word = if mac { alt } else { main }
+    if key == KEY_ENTER { code.newline(mut e.right, now); return true }
+    if key == KEY_TAB { if shift { code.dedent(mut e.right) } else { code.indent(mut e.right) }; return true }
+    if key == KEY_BACK { if word { code.delete_word_back(mut e.right) } else { code.delete_back(mut e.right, now) }; return true }
+    if key == KEY_DELETE { if word { code.delete_word_forward(mut e.right) } else { code.delete_forward(mut e.right, now) }; return true }
+    if alt && !main && (key == KEY_UP || key == KEY_DOWN) {
+        if shift { code.copy_lines(mut e.right, key == KEY_UP) } else { code.move_lines(mut e.right, key == KEY_UP) }
+        return true
+    }
+    if !main || alt { return false }
+    if k == 122i32 { let _ = if shift { e.right.redo() } else { e.right.undo() }; return true }
+    if k == 121i32 && !shift { let _ = e.right.redo(); return true }
+    if k == 47i32 || k == 63i32 { code.toggle_comment(mut e.right, e.path); return true }
+    if shift && k == 107i32 { code.delete_line(mut e.right); return true }
+    if !shift && k == 93i32 { code.indent(mut e.right); return true }
+    if !shift && k == 91i32 { code.dedent(mut e.right); return true }
+    false
+}
+
+/// One more caret, a line above or below the outermost one.
+fn Ed.add_caret(mut e: Ed, down: bool) -> bool {
+    if e.on_left { return false }
+    let edge = e.right.main().head
+    for s in e.right.sels() { if (down && s.head.line > edge.line) || (!down && s.head.line < edge.line) { edge = s.head } }
+    if down && edge.line + 1u32 >= e.right.line_count() || !down && edge.line == 0u32 { return true }
+    let p = e.right.clamp(code.Pos { line: if down { edge.line + 1u32 } else { edge.line - 1u32 }, col: edge.col })
+    e.right.add_sel(code.Sel { anchor: p, head: p })
+    true
+}
+
+/// Select every place that reads like the selection, or like the word at the caret.
+fn Ed.select_every(mut e: Ed) -> bool {
+    if e.right.main().is_empty() { code.select_word_at(mut e.right, e.right.main().head) }
+    let s = e.right.main()
+    if s.is_empty() || s.lo().line != s.hi().line { return true }
+    let q = code.Query { text: e.right.selected_text(), case_sensitive: true, whole_word: false }
+    e.select_hits(q)
+    true
+}
+fn Ed.select_hits(mut e: Ed, q: code.Query) {
+    let hits = Vec.new<code.Hit>()
+    code.find_in_lines(e.right, q, 0u32, e.right.line_count() - 1u32, mut hits)
+    let first = true
+    for h in hits {
+        let s = code.Sel { anchor: code.Pos { line: h.line, col: h.start }, head: code.Pos { line: h.line, col: h.end } }
+        if first { e.right.set_sel(s) } else { e.right.add_sel(s) }
+        first = false
+    }
+}
+
+/// Grow the selection to the word, then to what the nearest brackets hold, then to the brackets.
+fn Ed.select_around(mut e: Ed) -> bool {
+    let s = e.right.main()
+    if s.is_empty() { code.select_word_at(mut e.right, s.head); if !e.right.main().is_empty() { return true } }
+    let depth = 0i32
+    let line = s.lo().line
+    let col = s.lo().col.to_u64()
+    loop {
+        while col > 0u64 {
+            col -= 1u64
+            let c = e.right.line(line).byte(col)
+            if c == 41u8 || c == 93u8 || c == 125u8 { depth += 1i32 }
+            if c == 40u8 || c == 91u8 || c == 123u8 {
+                if depth > 0i32 { depth -= 1i32; continue }
+                let open = code.Pos { line, col: col.to_u32() }
+                e.right.set_sel(code.Sel { anchor: open, head: open })
+                if code.matching_brackets(e.right) is .Some((_, shut)) {
+                    let inner = code.Sel { anchor: code.Pos { line, col: open.col + 1u32 }, head: shut }
+                    if shut > open && (shut > s.hi() || shut == s.hi()) {
+                        e.right.set_sel(if inner.anchor == s.lo() && inner.head == s.hi() { code.Sel { anchor: open, head: code.Pos { line: shut.line, col: shut.col + 1u32 } } } else { inner })
+                        return true
+                    }
+                }
+            }
+        }
+        if line == 0u32 { break }
+        line -= 1u32
+        col = e.right.line(line).len()
+    }
+    code.select_all(mut e.right)
+    true
+}
+
+// ---- folding ----
+
+fn Ed.is_folded(e: Ed, line: u32) -> bool { for f in e.folds { if f.0 == line { return true } }; false }
+
+/// Fold at `line`, or the block around it.
+fn Ed.fold(mut e: Ed, line: u32) -> bool {
+    let at = line
+    loop {
+        if code.fold_range(e.right, at) is .Some((a, b)) {
+            if b >= line && !e.is_folded(a) {
+                e.folds.push((a, b))
+                e.folds_gen += 1u32
+                let h = e.right.main().head
+                if h.line > a && h.line <= b { let p = e.right.clamp(code.Pos { line: a, col: std.u32.MAX }); e.right.set_sel(code.Sel { anchor: p, head: p }) }
+                return true
+            }
+        }
+        if at == 0u32 { return true }
+        at -= 1u32
+    }
+}
+fn Ed.unfold(mut e: Ed, line: u32) -> bool {
+    let i = 0u64
+    while i < e.folds.len() { if e.folds[i].0 == line { let _ = e.folds.try_remove(i); e.folds_gen += 1u32 } else { i += 1u64 } }
+    true
+}
+fn Ed.fold_all(mut e: Ed) {
+    e.folds.clear()
+    let i = 0u32
+    while i < e.right.line_count() { if code.fold_range(e.right, i) is .Some((a, b)) { e.folds.push((a, b)); i = b }; i += 1u32 }
+    e.folds_gen += 1u32
+    let p = e.right.clamp(code.Pos { line: e.right.main().head.line, col: 0u32 })
+    e.right.set_sel(code.Sel { anchor: p, head: p })
+    e.leave_hidden(false, false)
+}
+/// Open whatever hides `line`.
+fn Ed.unhide(mut e: Ed, line: u32) {
+    let i = 0u64
+    while i < e.folds.len() { if line > e.folds[i].0 && line <= e.folds[i].1 { let _ = e.folds.try_remove(i); e.folds_gen += 1u32 } else { i += 1u64 } }
+    for r in e.rows { if r is .Fold { b0, count, .. } { if line >= b0 && line < b0 + count && !e.opened.contains(b0) { e.opened.push(b0); e.folds_gen += 1u32; return } } }
+}
+/// The caret must not stand in a folded part: move on to its edge.
+fn Ed.leave_hidden(mut e: Ed, down: bool, extend: bool) {
+    let s = e.right.main()
+    let to = s.head
+    for f in e.folds { if to.line > f.0 && to.line <= f.1 { to = if down && f.1 + 1u32 < e.right.line_count() { code.Pos { line: f.1 + 1u32, col: s.head.col } } else { code.Pos { line: f.0, col: std.u32.MAX } } } }
+    for r in e.rows { if r is .Fold { b0, count, .. } { if to.line >= b0 && to.line < b0 + count { to = if down || b0 == 0u32 { code.Pos { line: b0 + count, col: s.head.col } } else { code.Pos { line: b0 - 1u32, col: s.head.col } } } } }
+    if to == s.head { return }
+    let p = e.right.clamp(to)
+    e.right.set_sel(code.Sel { anchor: if extend { s.anchor } else { p }, head: p })
+}
+
+/// Up and down through wrapped lines, by what is on screen. False when that is not known.
+fn Ed.step_wrapped(mut e: Ed, down: bool, extend: bool) -> bool {
+    let s = if e.on_left { e.left.main() } else { e.right.main() }
+    let at = e.vis.len()
+    for i in 0u64..e.vis.len() { if e.holds(i, s.head) { at = i; break } }
+    if at == e.vis.len() { return false }
+    let x = cells(e.source(e.vis[at]), e.vis[at].a.to_u64(), s.head.col.to_u64())
+    let i = at
+    loop {
+        if down { i += 1u64 } else if i == 0u64 { return false } else { i -= 1u64 }
+        if i >= e.vis.len() { return false }
+        if e.vis[i].pane == e.vis[at].pane && e.vis[i].what is .Text && e.vis[i].left == e.on_left { break }
+    }
+    let p = code.Pos { line: e.vis[i].line, col: byte_at(e.source(e.vis[i]), e.vis[i].a.to_u64(), e.vis[i].b.to_u64(), x) }
+    let to = code.Sel { anchor: if extend { s.anchor } else { p }, head: p }
+    if e.on_left { e.left.set_sel(to) } else { e.right.set_sel(to) }
+    true
+}
+
+// ---- buttons ----
+
+fn App.ed_act(mut m: App, a: EdAct) {
+    m.dirty = true
+    match a {
+        .Layout => { m.ed_view.inline = !m.ed_view.inline; m.prefs.set("sb.diff.inline", if m.ed_view.inline { 1.0 } else { 0.0 }) }
+        .Collapse => { m.ed_view.collapse = !m.ed_view.collapse; m.prefs.set("sb.diff.collapse", if m.ed_view.collapse { 1.0 } else { 0.0 }) }
+        .Minimap => { m.ed_view.minimap = !m.ed_view.minimap; m.prefs.set("sb.minimap", if m.ed_view.minimap { 1.0 } else { 0.0 }) }
+        .OpenFile => { let p = m.active_path(); m.open_tab(p, .File, true, 0u32) }
+        .KeepMine => { if m.find_tab(m.active_tab() ?? 0u32) is .Some((b, t)) { m.set_conflict(b, t, .None) }; m.save_tab(true) }
+        .FindClose => m.close_find(),
+        .FindPrev => m.find_step(true),
+        .FindNext => m.find_step(false),
+        .FindCase => { m.ed_view.case = !m.ed_view.case; m.find_changed() }
+        .FindWord => { m.ed_view.word = !m.ed_view.word; m.find_changed() }
+        .FindRegex => { m.ed_view.regex = !m.ed_view.regex; m.find_changed() }
+        .FindOne => m.replace_step(),
+        .Suggest(ix) => m.accept_word(ix),
+        .StageHunk => m.stage_hunk(),
+        .FindAll => {
+            let q = m.query()
+            let with = code.unquote(m.fields[FieldId.Replace.ix()].text())
+            let .Some(ed) = m.take_ed() else { return }
+            if ed.readonly { m.put_ed(move ed); return }
+            let n = code.replace_every(mut ed.right, q, with)
+            m.edited(move ed)
+            m.say(if n == 1u32 { "Replaced 1 match" } else { "Replaced ${n} matches" })
+        }
+        .Prev | .Next | .LoadDisk | .Revert(_) | .Unfold(_) | .Fold(_) => {
+            let .Some(ed) = m.take_ed() else { return }
+            let changed = ed.button(a)
+            if changed { m.edited(move ed) } else { m.put_ed(move ed) }
+            m.focus_on(.Editor)
+        }
+        _ => {}
+    }
+}
+
+/// True when the text changed.
+fn Ed.button(mut e: Ed, a: EdAct) -> bool {
+    match a {
+        .Prev | .Next => {
+            if code.next_chunk(e.diff, e.right.main().head.line, a == .Prev) is .Some(i) {
+                let line = e.diff.chunks[i.to_u64()].b0
+                let p = e.right.clamp(code.Pos { line, col: 0u32 })
+                e.right.set_sel(code.Sel { anchor: p, head: p })
+                e.on_left = false
+                e.reveal = 2u8
+            }
+            false
+        }
+        .LoadDisk => {
+            if std.mem.replace(mut e.conflict, .None) is .Some((text, hash)) {
+                e.right.replace_all(text)
+                e.clean = text.clone()
+                e.hash = hash.clone()
+            }
+            true
+        }
+        .Revert(i) => { if i.to_u64() < e.diff.chunks.len() { code.revert_chunk(e.left, mut e.right, e.diff.chunks[i.to_u64()]) }; true }
+        .Unfold(b0) => { e.opened.push(b0); e.folds_gen += 1u32; false }
+        .Fold(line) => { let _ = if e.is_folded(line) { e.unfold(line) } else { e.fold(line) }; false }
+        _ => false,
+    }
+}
+
+fn App.stage_hunk(mut m: App) {
+    let uid = m.active_tab() ?? return
+    let (b, t) = m.find_tab(uid) ?? return
+    let next = Option<str>.None
+    if m.benches[b].tabs[t].ed is .Some(e) { next = code.stage_chunk_text(e.left, e.right, e.diff, e.right.main().head.line) }
+    let path = m.benches[b].tabs[t].path.clone()
+    if next is .Some(text) { m.job(.StageHunk { tab: uid, text: text.clone(), path: path.clone() }, .SetIndex { rel: path, content: text }) }
+}

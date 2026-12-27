@@ -30,7 +30,7 @@ pub struct MenuItem { label: str, cmd: MenuCmd, off: bool }
 }
 
 /// What a one-line prompt is for.
-@derive(Eq, Show) pub enum Wanted { Branch { hash: str }, Tag { hash: str } }
+@derive(Eq, Show) pub enum Wanted { Branch { hash: str }, Tag { hash: str }, Line }
 
 pub enum Top {
     None,
@@ -234,6 +234,7 @@ pub fn App.submit_prompt(mut m: App) {
     if move t is .Prompt { wanted, .. } {
         match move wanted {
             .Branch { hash } => m.git(.CommitAct { hash: move hash, action: .CreateBranch, name: name.clone() }, "Created and switched to ${name}"),
+            .Line => m.go_to_line((std.text.parse_u64(name) ?? 0u64).to_u32()),
             .Tag { hash } => m.git(.CommitAct { hash: hash.clone(), action: .CreateTag, name: name.clone() }, "Tagged ${short(hash)} as ${name}"),
         }
     }
@@ -251,6 +252,8 @@ pub const KEY_DOWN: i32 = 63233
 pub const KEY_LEFT: i32 = 63234
 pub const KEY_RIGHT: i32 = 63235
 pub const KEY_F1: i32 = 63236
+pub const KEY_F3: i32 = 63238
+pub const KEY_F5: i32 = 63240
 pub const KEY_DELETE: i32 = 63272
 pub const KEY_HOME: i32 = 63273
 pub const KEY_END: i32 = 63275

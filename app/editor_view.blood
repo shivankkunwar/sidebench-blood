@@ -1,0 +1,331 @@
+/// Draws what `prepare_editor` worked out. Colours are those of the original's editor theme.
+namespace sidebench
+
+pub fn view_editor(m: App, mut f: Frame, r: ui.Rect) {
+    let (b, t) = m.find_tab(m.active_tab() ?? 0u32) ?? return
+    if m.benches[b].tabs[t].ed is .Some(e) {
+        if e.conflict is .Some(_) { view_conflict(mut f, ui.Rect.new(r.x, r.y - CONFLICT_H, r.w, CONFLICT_H)) }
+        let g = m.geo(e)
+        f.fill(r.x, r.y, r.w, r.h, rgb(CANVAS))
+        // Wheels: the whole area scrolls up and down, each pane sideways.
+        let h = e.height()
+        let y = m.scroll[ScrollId.EdY.ix()]
+        f.wheels.push(Wheel { r, id: .EdY, max: std.f32.max(0.0, h - r.h), page: r.h })
+        f.wheels.push(Wheel { r: g.b, id: .EdX, max: std.f32.max(0.0, e.wide - (g.b.w - g.gutter_b)), page: g.b.w })
+        if g.a.w > 0.0 {
+            f.wheels.push(Wheel { r: g.a, id: .EdXLeft, max: std.f32.max(0.0, e.wide_left - (g.a.w - g.gutter_a)), page: g.a.w })
+            view_pane(m, mut f, e, g, 1u8)
+        }
+        view_pane(m, mut f, e, g, 0u8)
+        if g.a.w > 0.0 { view_gap(mut f, e, g, y) }
+        if m.ed_view.minimap { view_map(m, mut f, e, g, y) }
+        // Scrollbar, over the right pane.
+        let _ = f.scroll(ui.Rect.new(r.x, r.y, r.w - g.map.w, r.h), .EdY, y, h)
+        f.unclip()
+        if m.ed_view.finding { view_find(m, mut f, e, g) }
+        if !m.ed_view.words.is_empty() && m.now >= m.ed_view.words_at && m.focus == .Editor { view_words(m, mut f) }
+    }
+}
+
+fn view_conflict(mut f: Frame, r: ui.Rect) {
+    f.fill(r.x, r.y, r.w, r.h, rgb(0x2B1E0A))
+    f.fill(r.x, r.y + r.h - 1.0, r.w, 1.0, veil(LINE_STRONG))
+    let _ = f.text(r.x + 12.0, r.y, r.w - 220.0, r.h, "File changed on disk while you had unsaved edits.", ink(INK, 11.5))
+    let x = r.x + r.w - 12.0
+    x -= tool_button(mut f, x, r.y + 6.0, "Load Disk", .Ed(.LoadDisk)) + 6.0
+    let _ = tool_button(mut f, x, r.y + 6.0, "Keep Mine", .Ed(.KeepMine))
+}
+
+fn view_pane(m: App, mut f: Frame, e: Ed, g: Geo, pane: u8) {
+    let p = if pane == 1u8 { g.a } else { g.b }
+    let gutter = if pane == 1u8 { g.gutter_a } else { g.gutter_b }
+    let y0 = p.y - m.scroll[ScrollId.EdY.ix()]
+    let code_r = ui.Rect.new(p.x + gutter, p.y, std.f32.max(0.0, p.w - gutter), p.h)
+    let x0 = code_r.x + 6.0 - m.scroll[if pane == 1u8 { ScrollId.EdXLeft.ix() } else { ScrollId.EdX.ix() }]
+    let mine = e.on_left == (pane == 1u8)
+    let has_keys = m.focus == .Editor && m.active_window && mine
+    let caret_line = if pane == 1u8 { e.left.main().head.line } else { e.right.main().head.line }
+    let num_w = gutter - 15.0 - (if e.two { 15.0 } else { 0.0 })
+    let bar = if e.two { 3.0 } else { 0.0 }
+    f.clip(p)
+    let _ = f.spot(p, .Ed(.Text { left: pane == 1u8 }), if pane == 1u8 { "original text" } else { "editor" }, .Text)
+    // Backgrounds of whole lines, then the gutter.
+    for v in e.vis {
+        if v.pane != pane { continue }
+        let y = y0 + v.y
+        if v.what is .Hole { hatch(mut f, ui.Rect.new(p.x, y, p.w, v.h), p); continue }
+        if v.what is .Fold { count } {
+            let r = ui.Rect.new(p.x, y, p.w, v.h)
+            let hot = f.spot(r, .Ed(.Unfold(v.line)), "${count} unchanged lines", .Pointer)
+            f.fill(r.x, r.y, r.w, r.h, rgb(if hot { 0x1C1C1C } else { 0x161616 }))
+            f.fill(r.x, r.y, r.w, 1.0, veil(0.06))
+            f.fill(r.x, r.y + r.h - 1.0, r.w, 1.0, veil(0.06))
+            let _ = f.text(r.x + 12.0, r.y, r.w, r.h, "··· ${count} unchanged lines ···", ink(if hot { 0xD4D4D4 } else { 0x8B949E }, 11.5, .Mono))
+            continue
+        }
+        let red = v.left
+        let on = !v.left == (pane == 0u8) && v.line == caret_line && mine
+        if v.changed { f.fill(code_r.x, y, code_r.w, v.h, if red { rgb(0xF85149, 0.15) } else { rgb(0x2EA043, 0.12) }) }
+        if on { f.fill(p.x, y, p.w, v.h, veil(0.04)) }
+        if v.changed { f.fill(p.x, y, bar, v.h, rgb(if red { 0xF85149 } else { 0x2EA043 })) }
+        if !v.head { continue }
+        if !(v.left && pane == 0u8) {
+            let _ = f.text(p.x + bar, y, num_w - 3.0, v.h, "${v.line + 1u32}", ink(if on { 0xE1E4E8 } else { 0x6E7681 }, CODE_SIZE, .Mono).right())
+        }
+        if v.changed { let _ = f.text(code_r.x - 13.0, y, 12.0, v.h, if red { "−" } else { "+" }, ink(if red { 0xF85149 } else { 0x2EA043 }, CODE_SIZE, .Mono).centered()) }
+        if v.fold != 0u8 {
+            let fr = ui.Rect.new(p.x + bar + num_w, y, 14.0, v.h)
+            let hot = f.spot(fr, .Ed(.Fold(v.line)), if v.fold == 2u8 { "Unfold line" } else { "Fold line" }, .Pointer)
+            f.icon(fr.x, fr.y, fr.w, fr.h, if v.fold == 2u8 { IC_RIGHT } else { IC_DOWN }, 11.0, rgb(if hot { 0xE1E4E8 } else { 0x6E7681 }))
+        }
+    }
+    f.clip(code_r)
+    for i in 0u64..e.vis.len() {
+        let v = e.vis[i]
+        if v.pane != pane || !(v.what is .Text) { continue }
+        let s = e.source(v)
+        let y = y0 + v.y
+        let last = i + 1u64 >= e.vis.len() || e.vis[i + 1u64].head || e.vis[i + 1u64].pane != pane
+        if v.changed {
+            for k in if v.left { e.marks_l.view_of() } else { e.marks_r.view_of() } {
+                if k.line == v.line { let (x, w) = band(s, v, k.start, k.end, x0, g.cell); if w > 0.0 { f.fill(x, y, w, v.h, if v.left { rgb(0xF85149, 0.22) } else { rgb(0x2EA043, 0.18) }) } }
+            }
+        }
+        if !v.left {
+            for h in e.same { if h.line == v.line { let (x, w) = band(s, v, h.start, h.end, x0, g.cell); if w > 0.0 { f.fill(x, y, w, v.h, rgb(0xADD6FF, 0.15)) } } }
+            for h in e.hits {
+                if h.line != v.line { continue }
+                let s0 = e.right.main()
+                let now = s0.lo().line == v.line && s0.lo().col == h.start && s0.hi().col == h.end
+                let (x, w) = band(s, v, h.start, h.end, x0, g.cell); if w > 0.0 { f.fill(x, y, w, v.h, if now { rgb(0x9E6A03) } else { rgb(MATCH, 0.33) }) }
+            }
+            if e.pair is .Some((a, b)) {
+                for q in [a, b] { if q.line == v.line && has_keys { let (x, w) = band(s, v, q.col, q.col + 1u32, x0, g.cell); if w > 0.0 { f.boxed(ui.Rect.new(x, y + 1.0, w, v.h - 2.0), 2.0, rgb(ACCENT, 0.25), rgb(0x888888, 0.45)) } } }
+            }
+        }
+        if v.left == (pane == 1u8) {
+            for q in if v.left { e.left.sels() } else { e.right.sels() } {
+                if q.is_empty() || q.lo().line > v.line || q.hi().line < v.line { continue }
+                let lo = if q.lo().line == v.line { std.num.max(q.lo().col, v.a) } else { v.a }
+                let past = q.hi().line > v.line
+                let hi = if past { v.b } else { std.num.min(q.hi().col, v.b) }
+                if lo > hi { continue }
+                let x = x_of(s, v, lo, x0, g.cell)
+                let w = if past && last { code_r.x + code_r.w - x } else { x_of(s, v, hi, x0, g.cell) - x }
+                f.fill(x, y, w, v.h, rgb(0x264F78, if has_keys { 0.9 } else { 0.6 }))
+            }
+        }
+        code_line(mut f, s, v, e.spans.view_of(), x0, y, g.cell, code_r)
+        if v.fold == 2u8 && last {
+            let r = ui.Rect.new(x_of(s, v, v.b, x0, g.cell) + 6.0, y + 3.0, 20.0, v.h - 6.0)
+            let _ = f.spot(r, .Ed(.Fold(v.line)), "Unfold", .Pointer)
+            f.boxed(r, 3.0, rgb(0x1F1F1F), veil(LINE_STRONG))
+            let _ = f.text(r.x, r.y, r.w, r.h, "···", ink(0x8B949E, 10.0, .Mono).centered())
+        }
+    }
+    // Carets lie over the text.
+    for i in 0u64..e.vis.len() {
+        let v = e.vis[i]
+        if v.pane != pane || !mine || !(m.focus == .Editor) { continue }
+        let main = if e.on_left { e.left.main() } else { e.right.main() }
+        for q in if e.on_left { e.left.sels() } else { e.right.sels() } {
+            if !e.holds(i, q.head) { continue }
+            let x = x0 + cells(e.source(v), v.a.to_u64(), q.head.col.to_u64()) * g.cell
+            let y = y0 + v.y
+            if q == main { f.caret = .Some(ui.Rect.new(x, y, 1.0, v.h)) }
+            if m.blink && m.active_window { f.lift(); f.fill(x - 0.5, y + 1.0, 1.5, v.h - 2.0, rgb(0xAEAFAD)) }
+        }
+    }
+    f.unclip()
+    f.unclip()
+}
+
+fn x_of(s: str, v: Vis, c: u32, x0: f32, cell: f32) -> f32 { x0 + cells(s, v.a.to_u64(), c.to_u64()) * cell }
+
+/// Left edge and width of the part of `lo..hi` on this line; width 0 when there is none.
+fn band(s: str, v: Vis, lo: u32, hi: u32, x0: f32, cell: f32) -> (f32, f32) {
+    let a = std.num.max(lo, v.a)
+    let b = std.num.min(hi, v.b)
+    if a >= b { return (0.0, 0.0) }
+    let x = x_of(s, v, a, x0, cell)
+    (x, x_of(s, v, b, x0, cell) - x)
+}
+
+/// One line of code: pieces of one colour, placed on the cell grid.
+fn code_line(mut f: Frame, s: str, v: Vis, spans: [code.Span], x0: f32, y: f32, cell: f32, r: ui.Rect) {
+    let i = v.a.to_u64()
+    let end = v.b.to_u64()
+    let k = v.s0.to_u64()
+    let col: f32 = 0.0
+    let most = (r.x + r.w - x0) / cell
+    let least = (r.x - x0) / cell
+    while i < end && col < most {
+        while k < v.s1.to_u64() && spans[k].end.to_u64() <= i { k += 1u64 }
+        let here = k < v.s1.to_u64() && spans[k].start.to_u64() <= i
+        let tone = if here { spans[k].tone } else { code.Tone.Plain }
+        let stop = if here { std.num.min(end, spans[k].end.to_u64()) } else if k < v.s1.to_u64() { std.num.min(end, spans[k].start.to_u64()) } else { end }
+        while i < stop {
+            let c = s.byte(i)
+            if c == 9u8 { col += (TAB - col.to_u32() % TAB).to_f32(); i += 1u64; continue }
+            if c == 32u8 { col += 1.0; i += 1u64; continue }
+            let wide = c >= 128u8
+            let j = i + 1u64
+            // Single spaces stay inside a piece; that keeps the number of pieces low.
+            while j < stop { let d = s.byte(j); if d == 9u8 || (d >= 128u8) != wide || (d == 32u8 && (j + 1u64 >= stop || s.byte(j + 1u64) == 32u8)) { break }; j += 1u64 }
+            let w = if wide { s[i..j].str_width().to_f32() } else { (j - i).to_f32() }
+            if col + w > least && col < most {
+                let from = i
+                let to = j
+                let x = col
+                if !wide {
+                    if x < least - 1.0 { let skip = (least - x).to_u64(); from += skip; x += skip.to_f32() }
+                    if x + (to - from).to_f32() > most + 1.0 { to = std.num.min(to, from + (most + 1.0 - x).to_u64()) }
+                }
+                let face = if tone == .Comment { Face.MonoItalic } else if tone == .Heading { Face.MonoBold } else { Face.Mono }
+                let _ = f.text(x0 + x * cell, y, w * cell + 40.0, v.h, s[from..to], ink(code.tone_rgb(tone), CODE_SIZE, face))
+            }
+            col += w
+            i = j
+        }
+    }
+}
+
+/// VS Code's diagonal fill for lines that exist only on the other side.
+fn hatch(mut f: Frame, r: ui.Rect, pane: ui.Rect) {
+    let c = overlap(r, pane)
+    if c.w <= 0.0 || c.h <= 0.0 { return }
+    f.clip(c)
+    let step: f32 = 11.3
+    // Lines start at multiples of the step from the pane's corner, so they stay put while scrolling sideways.
+    let x = c.x - c.h - step
+    while x < c.x + c.w { f.line(x, c.y + c.h, x + c.h, c.y, 1.0, rgb(0xCCCCCC, 0.08)); x += step }
+    f.unclip()
+}
+
+/// Between the two sides of a diff: a button per change that brings the original back.
+fn view_gap(mut f: Frame, e: Ed, g: Geo, y: f32) {
+    let x = g.a.x + g.a.w
+    f.fill(x, g.r.y, 1.0, g.r.h, veil(LINE))
+    if e.readonly { return }
+    f.clip(ui.Rect.new(x, g.r.y, GAP_W, g.r.h))
+    f.fill(x + GAP_W - 1.0, g.r.y, 1.0, g.r.h, veil(LINE))
+    let row = 0u64
+    let i = 0u64
+    while row < e.rows.len() && i < e.diff.chunks.len() {
+        let c = e.diff.chunks[i]
+        let hit = match e.rows[row] {
+            .Pair { a, b, changed } => changed && (a >= c.a0 && a < c.a1 || b >= c.b0 && b < c.b1),
+            .OnlyA { a } => a >= c.a0 && a < c.a1,
+            .OnlyB { b } => b >= c.b0 && b < c.b1,
+            _ => false,
+        }
+        if hit {
+            let ty = g.r.y + e.tops[row] - y
+            if ty > g.r.y + g.r.h { break }
+            if ty > g.r.y - LINE_PT {
+                let r = ui.Rect.new(x + 2.0, ty + 1.0, GAP_W - 4.0, LINE_PT - 2.0)
+                let hot = f.spot(r, .Ed(.Revert(i.to_u32())), "Revert this chunk", .Pointer)
+                f.boxed(r, 4.0, rgb(if hot { 0x2A2A2A } else { 0x1F1F1F }), veil(0.14))
+                let _ = f.text(r.x, r.y, r.w, r.h, "→", ink(0xD4D4D4, 11.0).centered())
+            }
+            i += 1u64
+        }
+        row += 1u64
+    }
+    f.unclip()
+}
+
+fn view_map(m: App, mut f: Frame, e: Ed, g: Geo, y: f32) {
+    let r = g.map
+    f.lift()
+    f.fill(r.x, r.y, r.w, r.h, rgb(CANVAS))
+    let hot = f.spot(r, .Ed(.Map), if e.two { "overview" } else { "minimap" }) || (m.drag is .Minimap { .. })
+    f.clip(r)
+    if e.two {
+        // The whole file in the height: red left for removed, green right for added.
+        let k = r.h / std.f32.max(1.0, std.f32.max(e.height(), r.h))
+        let half = std.f32.floor(r.w / 2.0)
+        for i in 0u64..e.rows.len() {
+            let (red, green) = match e.rows[i] { .Pair { changed, .. } => (changed, changed), .OnlyA { .. } => (true, false), .OnlyB { .. } => (false, true), _ => (false, false) }
+            if !red && !green { continue }
+            let j = i
+            while j + 1u64 < e.rows.len() && e.rows[j + 1u64] is .Pair { changed: true, .. } && red && green { j += 1u64 }
+            let top = r.y + e.tops[i] * k
+            let h = std.f32.max(2.0, (e.tops[j + 1u64] - e.tops[i]) * k)
+            if red { f.fill(r.x, top, half, h, rgb(0xF85149, 0.85)) }
+            if green { f.fill(r.x + half, top, r.w - half, h, rgb(0x2EA043, 0.9)) }
+        }
+    } else {
+        let from = e.map_window(y, g)
+        for d in e.map {
+            let c = rgb(code.tone_rgb(d.tone), 0.7)
+            f.fill(r.x + 6.0 + d.col.to_f32(), r.y + d.line.to_f32() * 2.0 - from, d.len.to_f32(), 1.5, c)
+        }
+        let first = (from / 2.0).to_u32()
+        for n in first..std.num.min(e.right.line_count(), first + (r.h / 2.0).to_u32() + 2u32) {
+            let t = e.right.line(n)
+            if t.starts_with("<<<<<<<") || t.starts_with(">>>>>>>") || t == "=======" { f.fill(r.x, r.y + n.to_f32() * 2.0 - from, r.w, 2.0, rgb(0x0078D4, 0.45)) }
+        }
+    }
+    if hot || e.two {
+        let (top, h) = e.slider(y, g)
+        f.lift()
+        f.fill(r.x, r.y + top, r.w, h, if m.drag is .Minimap { .. } { rgb(0xBFBFBF, 0.2) } else if hot { rgb(0x646464, 0.35) } else { rgb(0x797979, 0.2) })
+    }
+    f.unclip()
+}
+
+/// Find and replace, at the top right of the code.
+fn view_find(m: App, mut f: Frame, e: Ed, g: Geo) {
+    let w = std.f32.min(420.0, g.b.w - 20.0)
+    let h = if e.readonly { 34.0 } else { 64.0 }
+    let r = ui.Rect.new(g.b.x + g.b.w - w - 14.0, g.b.y, w, h)
+    f.lift()
+    shadow(mut f, r, 0.0)
+    f.boxed(r, 4.0, rgb(0x141414), veil(LINE_STRONG))
+    let _ = f.spot(r, .Block, "")
+    let bw = w - 190.0
+    let y = r.y + 5.0
+    f.field(ui.Rect.new(r.x + 8.0, y, bw, 24.0), m.fields[FieldId.Find.ix()], .Find, m.field_on(.Find), m.blink, field_look(.Find))
+    let x = r.x + 8.0 + bw + 4.0
+    for k in [(IC_CASE, "Match Case", EdAct.FindCase, m.ed_view.case), (IC_WHOLE_WORD, "Match Whole Word", .FindWord, m.ed_view.word), (IC_REGEX, "Use Regular Expression", .FindRegex, m.ed_view.regex)] {
+        if k.3 { f.boxed(ui.Rect.new(x, y + 1.0, 22.0, 22.0), 3.0, rgb(ACCENT, 0.4), rgb(ACCENT)) }
+        let _ = f.icon_button(x, y + 1.0, 22.0, k.0, k.1, .Ed(k.2), k.3, 14.0)
+        x += 24.0
+    }
+    let _ = f.icon_button(x + 2.0, y + 1.0, 22.0, IC_ARROW_UP, "Previous Match (Shift+Enter)", .Ed(.FindPrev), false, 14.0)
+    let _ = f.icon_button(x + 26.0, y + 1.0, 22.0, IC_ARROW_DOWN, "Next Match (Enter)", .Ed(.FindNext), false, 14.0)
+    let _ = f.icon_button(x + 50.0, y + 1.0, 22.0, IC_CLOSE, "Close (Escape)", .Ed(.FindClose), false, 14.0)
+    let some = !m.fields[FieldId.Find.ix()].text().is_empty()
+    let count = if !some { "" } else if m.ed_view.total == 0u32 { "No results" } else if m.ed_view.nth == 0u32 { "${m.ed_view.total} found" } else { "${m.ed_view.nth} of ${m.ed_view.total}" }
+    if e.readonly { return }
+    y += 29.0
+    f.field(ui.Rect.new(r.x + 8.0, y, bw, 24.0), m.fields[FieldId.Replace.ix()], .Replace, m.field_on(.Replace), m.blink, field_look(.Replace))
+    x = r.x + 8.0 + bw + 4.0
+    let _ = f.icon_button(x, y + 1.0, 22.0, IC_REPLACE, "Replace (Enter)", .Ed(.FindOne), false, 14.0)
+    let _ = f.icon_button(x + 24.0, y + 1.0, 22.0, IC_REPLACE_ALL, "Replace All", .Ed(.FindAll), false, 14.0)
+    let _ = f.text(x + 52.0, y, 120.0, 24.0, count, ink(if some && m.ed_view.total == 0u32 { 0xF48771 } else { 0x9D9D9D }, 11.5))
+}
+
+/// Words that would finish the one being typed.
+fn view_words(m: App, mut f: Frame) {
+    let c = f.caret ?? return
+    let n = m.ed_view.words.len()
+    let shown = std.num.min(n, 8u64)
+    let at = m.ed_view.word_at.to_u64()
+    let first = if at >= shown { at + 1u64 - shown } else { 0u64 }
+    let w: f32 = 140.0
+    for i in first..first + shown { w = std.f32.max(w, f.width(m.ed_view.words[i], ink(INK, 12.0, .Mono)) + 20.0) }
+    let h = shown.to_f32() * 20.0 + 4.0
+    let y = if c.y + c.h + h + 4.0 > m.h - STATUS_H { c.y - h - 2.0 } else { c.y + c.h + 2.0 }
+    let r = ui.Rect.new(std.f32.min(c.x - 8.0, m.w - w - 8.0), y, w, h)
+    f.lift()
+    shadow(mut f, r, 4.0)
+    f.boxed(r, 4.0, rgb(0x161616), veil(LINE_STRONG))
+    for i in first..first + shown {
+        let row = ui.Rect.new(r.x + 2.0, r.y + 2.0 + (i - first).to_f32() * 20.0, w - 4.0, 20.0)
+        let hot = f.spot(row, .Ed(.Suggest(i.to_u32())), m.ed_view.words[i])
+        if i == at { f.round(row, 3.0, rgb(0x04395E)) } else if hot { f.round(row, 3.0, veil(0.06)) }
+        let _ = f.text(row.x + 8.0, row.y, w - 16.0, 20.0, m.ed_view.words[i], ink(if i == at { 0xFFFFFF } else { 0xCCCCCC }, 12.0, .Mono))
+    }
+}

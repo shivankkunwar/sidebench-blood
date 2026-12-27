@@ -114,11 +114,11 @@ pub fn App.open_commit_file(mut m: App, hash: str, parent: str, path: str) {
 /// Put a tab on screen and bring its text up to date.
 fn App.show_tab(mut m: App, uid: u32) {
     let b = m.bench_ix(m.space_id()) ?? 0u64
-    if m.benches[b].active != uid { m.keep_scroll(); m.close_find() }
+    if m.benches[b].active != uid { m.close_find() }
     m.benches[b].active = uid
     m.load_tab()
-    m.restore_scroll()
     m.focus_on(.Editor)
+    m.reveal_active()
     m.dirty = true
 }
 
@@ -170,12 +170,15 @@ pub fn App.save_tab(mut m: App, force: bool) {
     let mode = m.benches[b].tabs[t].mode
     if mode == .Staged || mode == .Commit { return }
     let path = m.benches[b].tabs[t].path.clone()
+    let rev = 0u64
     if m.benches[b].tabs[t].ed is .Some(e) {
         if e.readonly { return }
+        rev = e.right.rev()
         m.job(.Save { tab: uid, path: path.clone() }, .Save {
             rel: path.clone(), text: e.right.text(), expected_hash: if force { .None } else { .Some(e.hash.clone()) }, crlf: e.crlf, has_bom: e.bom, format: true,
         })
     }
+    if move m.take_ed() is .Some(e) { e.saving = rev; m.put_ed(move e) }
 }
 
 fn App.on_saved(mut m: App, sid: u32, uid: u32, path: str, move done: core.Done) {
@@ -210,7 +213,8 @@ pub fn App.drop_tab(mut m: App, uid: u32) {
         let n = m.benches[b].tabs.len()
         m.benches[b].active = if n == 0u64 { 0u32 } else { m.benches[b].tabs[std.num.min(t, n - 1u64)].uid }
         m.close_find()
-        if n == 0u64 { if m.focus == .Editor { m.focus = .None } } else { m.load_tab(); m.restore_scroll() }
+        if n == 0u64 { if m.focus == .Editor { m.focus = .None } } else { m.load_tab() }
+        m.reveal_active()
     }
 }
 

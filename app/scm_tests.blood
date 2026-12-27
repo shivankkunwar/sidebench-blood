@@ -1,0 +1,209 @@
+/// Tests for the Source Control panel.
+namespace sidebench
+
+fn scm_desk(move st: core.RepoStatus) -> Desk {
+    let d = desk_on("/work/demo")
+    let sid = d.app.space_id()
+    d.app.show_view(.Git)
+    d.app.on_done(sid, .Status, "/work/demo", .Status(move st))
+    let _ = d.asked()
+    d.draw()
+    d
+}
+
+fn make_file(path: str, staged: u8, unstaged: u8, untracked: bool) -> core.ChangedFile {
+    core.ChangedFile { path: path.clone(), staged, unstaged, untracked }
+}
+
+fn sample_status() -> core.RepoStatus {
+    let files = Vec.new<core.ChangedFile>()
+    files.push(make_file("src/app.ts", 77u8, 0u8, false))       // staged M
+    files.push(make_file("src/old.rs", 0u8, 68u8, false))       // unstaged D
+    files.push(make_file("docs/new.md", 0u8, 63u8, true))       // untracked U
+    files.push(make_file("conflict.txt", 85u8, 85u8, false))    // conflict UU
+    core.RepoStatus {
+        is_repo: true,
+        branch: "main",
+        head_oid: "1111111111111111111111111111111111111111",
+        ahead: 0u32,
+        behind: 0u32,
+        upstream: .Some("origin/main"),
+        files: move files,
+    }
+}
+
+test "scm groups, counts, collapse and single vs double click tabs" {
+    let d = scm_desk(sample_status())
+    assert d.shows("SOURCE CONTROL")
+    assert d.shows("MERGE CHANGES")
+    assert d.shows("STAGED CHANGES")
+    assert d.shows("CHANGES")
+    assert d.shows("app.ts")
+    assert d.shows("old.rs")
+    assert d.shows("new.md")
+    assert d.shows("conflict.txt")
+
+    // Collapse Staged Changes hides app.ts; reopening brings it back.
+    d.click_on("STAGED CHANGES")
+    d.draw()
+    assert !d.shows("app.ts")
+    d.click_on("STAGED CHANGES")
+    d.draw()
+    assert d.shows("app.ts")
+
+    // Single click opens a preview diff tab.
+    d.click_on("src/app.ts • M")
+    d.draw()
+    let b = d.app.bench_ix(d.app.space_id()) ?? 0u64
+    assert d.app.benches[b].tabs.len() == 1u64
+    assert d.app.benches[b].tabs[0u64].mode == .Staged
+    assert d.app.benches[b].tabs[0u64].preview
+
+    // Double click within 450 ms pins the tab.
+    d.click_on("src/app.ts • M")
+    d.draw()
+    assert !d.app.benches[b].tabs[0u64].preview
+
+    // Advance time and single-click an unstaged file -> preview .Diff tab.
+    d.app.now += 1_000_000_000u64
+    d.click_on("docs/new.md • Untracked")
+    d.draw()
+    assert d.app.benches[b].tabs.len() == 2u64
+    assert d.app.benches[b].tabs[1u64].mode == .Diff
+    assert d.app.benches[b].tabs[1u64].preview
+}
+
+test "scm stage, unstage and discard confirmations" {
+    let d = scm_desk(sample_status())
+
+    // Stage one file (docs/new.md is the last row in Changes).
+    d.click_on("Stage Changes")
+    let jobs = d.asked()
+    assert jobs.len() == 1u64
+    assert jobs[0u64] == core.Job.Stage { rel: "docs/new.md" }
+    assert d.app.git_busy
+    // Finish job so git_busy resets.
+    let sid = d.app.space_id()
+    d.app.on_done(sid, .Git { note: "Staged docs/new.md", clear_commit: false }, "/work/demo", .Did(""))
+    let _ = d.asked()
+    assert !d.app.git_busy
+
+    // Unstage one file.
+    d.click_on("Unstage Changes")
+    let jobs2 = d.asked()
+    assert jobs2.len() == 1u64
+    assert jobs2[0u64] is .Unstage { .. }
+    d.app.on_done(sid, .Git { note: "Unstaged", clear_commit: false }, "/work/demo", .Did(""))
+    let _ = d.asked()
+
+    // Stage All Changes.
+    d.click_on("Stage All Changes")
+    let jobs3 = d.asked()
+    assert jobs3.len() == 1u64
+    assert jobs3[0u64] == core.Job.Stage { rel: "" }
+    d.app.on_done(sid, .Git { note: "Staged all changes", clear_commit: false }, "/work/demo", .Did(""))
+    let _ = d.asked()
+
+    // Discard untracked file asks with exact DELETE text and "Delete File".
+    d.click_on("Discard Changes")
+    d.draw()
+    assert d.shows("DELETE new.md")
+    assert d.shows("FOREVER LOST")
+    assert d.shows("Delete File")
+    d.click_on("Cancel")
+    d.draw()
+    assert d.asked().is_empty()
+
+    // Discard All Changes mentions untracked count and confirms.
+    d.click_on("Discard All Changes")
+    d.draw()
+    assert d.shows("discard ALL changes in 2 file(s)")
+    assert d.shows("1 untracked file(s) will be DELETED")
+    d.click_on("Discard All")
+    let djobs = d.asked()
+    assert djobs.len() == 1u64
+    assert djobs[0u64] is .Discard { .. }
+}
+
+test "scm commit message growth, ctrl+enter and commit-all prompt" {
+    let files = Vec.new<core.ChangedFile>()
+    files.push(make_file("README.md", 0u8, 77u8, false))
+    let st = core.RepoStatus {
+        is_repo: true,
+        branch: "feat/ui",
+        head_oid: "aaaa",
+        files: move files,
+    }
+    let d = scm_desk(move st)
+    assert d.shows("Message (Ctrl+Enter to commit")
+    assert d.seek("Message (Ctrl+Enter to commit on \"feat/ui\")") is .Some(_)
+
+    // Empty message focuses Commit field and sends no job.
+    d.click_on("Commit")
+    assert d.app.focus == .Field(.Commit)
+    assert d.asked().is_empty()
+
+    // Typing multiple lines grows the Commit field height.
+    let h0 = d.app.fields[FieldId.Commit.ix()].segs(d.frame.g, 236.0, field_look(.Commit)).len()
+    d.typing("first line")
+    d.keys("enter")
+    d.typing("second line")
+    d.keys("enter")
+    d.typing("third line")
+    let h1 = d.app.fields[FieldId.Commit.ix()].segs(d.frame.g, 236.0, field_look(.Commit)).len()
+    assert h1 > h0
+
+    // Ctrl+Enter with nothing staged asks to stage all and commit.
+    d.keys("ctrl+enter")
+    d.draw()
+    assert d.shows("There are no staged changes to commit.")
+    assert d.shows("Yes")
+    d.click_on("Yes")
+    let jobs = d.asked()
+    assert jobs.len() == 1u64
+    assert jobs[0u64] == core.Job.Commit { message: "first line\nsecond line\nthird line", stage_all_if_none: true }
+
+    // Completing commit clears the commit field and shows "Committed".
+    let sid = d.app.space_id()
+    d.app.on_done(sid, .Git { note: "Committed", clear_commit: true }, "/work/demo", .Did(""))
+    assert d.app.fields[FieldId.Commit.ix()].text().is_empty()
+    assert d.app.toast == "Committed"
+}
+
+test "scm publish, sync, detached head and non-repo states" {
+    // Clean branch with no upstream -> Publish Branch.
+    let st1 = core.RepoStatus { is_repo: true, branch: "feature", head_oid: "1111", upstream: .None }
+    let d1 = scm_desk(move st1)
+    assert d1.shows("Publish Branch")
+    assert d1.shows("No changes.")
+    assert d1.shows("HEAD.")
+    d1.click_on("Publish Branch")
+    let j1 = d1.asked()
+    assert j1.len() == 1u64
+    assert j1[0u64] == core.Job.Sync { op: .Publish }
+
+    // Clean branch with upstream and ahead/behind -> Sync Changes.
+    let st2 = core.RepoStatus { is_repo: true, branch: "main", head_oid: "1111", ahead: 2u32, behind: 1u32, upstream: .Some("origin/main") }
+    let d2 = scm_desk(move st2)
+    assert d2.shows("Sync Changes 1↓ 2↑")
+    d2.click_on("Sync Changes")
+    let j2 = d2.asked()
+    assert j2.len() == 1u64
+    assert j2[0u64] == core.Job.Sync { op: .Sync }
+
+    // Detached HEAD with no upstream -> does NOT offer Publish Branch.
+    let st3 = core.RepoStatus { is_repo: true, branch: "(detached)", head_oid: "1111", upstream: .None }
+    let d3 = scm_desk(move st3)
+    assert !d3.shows("Publish Branch")
+    assert d3.shows("Commit")
+
+    // Non-repo -> "Not a git repository." + "Open Folder" button.
+    let st4 = core.RepoStatus { is_repo: false }
+    let d4 = scm_desk(move st4)
+    assert d4.shows("Not a git repository.")
+    assert d4.shows("Open Folder")
+    d4.click_on("Open Folder")
+    let picked = false
+    for o in d4.app.out { if o is .PickFolder { picked = true } }
+    assert picked
+}

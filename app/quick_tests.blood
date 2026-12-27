@@ -1,0 +1,111 @@
+/// Tests for Quick Open overlay and fuzzy ranking.
+namespace sidebench
+
+test "fuzzy_score matches QuickOpen.vue ranking rules" {
+    // Non-match returns -1.
+    assert fuzzy_score("xyz", "src/main.rs") < 0i64
+
+    // Basename hit beats path-only hit.
+    let base_hit = fuzzy_score("app", "src/App.vue")
+    let path_hit = fuzzy_score("app", "app/index.vue")
+    assert base_hit > path_hit
+
+    // Consecutive run beats scattered characters.
+    let run_hit = fuzzy_score("tree", "src/ExplorerTree.vue")
+    let scat_hit = fuzzy_score("tree", "src/txrxexe.vue")
+    assert run_hit > scat_hit
+
+    // Shorter path wins over longer path with equal match.
+    assert fuzzy_score("main", "main.rs") > fuzzy_score("main", "a/b/c/main.rs")
+
+    // Case-insensitive and separator boundary bonus.
+    assert fuzzy_score("ET", "src/components/explorer-tree.vue") > 0i64
+}
+
+test "quick open filters, navigates with Up/Down/Enter/Escape, and shows path next to name" {
+    let d = desk_on("/work/demo")
+    let _ = d.asked()
+
+    // Alt+P opens Quick Open and requests files when none are cached yet.
+    d.keys("alt+p")
+    assert d.app.top is .Quick
+    let jobs = d.asked()
+    let saw_list = false
+    for j in jobs { if j == .ListFiles { saw_list = true } }
+    assert saw_list
+
+    // Files arriving while Quick Open is open immediately populate results.
+    let files: Vec<str> = [
+        "README.md",
+        "src/components/ExplorerTree.vue",
+        "src/components/SearchSidebar.vue",
+        "src/App.vue",
+        "src/lib/fileIcons.ts",
+    ]
+    d.app.on_done(d.app.space_id(), .Files, d.app.cwd(), .Files(move files))
+    d.draw()
+    assert d.app.quick.items.len() == 5u64
+    // Basename and folder path are both rendered.
+    assert d.shows("ExplorerTree.vue")
+    assert d.shows("src/components")
+
+    // Typing filters and ranks best match first.
+    d.typing("vue")
+    assert d.app.quick.items.len() == 3u64
+    assert d.app.quick.at == 0u32
+
+    // Up at 0 stays at 0; Down advances; clamped at last item.
+    d.keys("up")
+    assert d.app.quick.at == 0u32
+    d.keys("down")
+    assert d.app.quick.at == 1u32
+    d.keys("down")
+    assert d.app.quick.at == 2u32
+    d.keys("down")
+    assert d.app.quick.at == 2u32
+    d.keys("up")
+    assert d.app.quick.at == 1u32
+
+    // Enter opens the selected file in Review room and closes overlay.
+    let want = d.app.quick.items[1u64].clone()
+    d.keys("enter")
+    assert d.app.top is .None
+    assert d.app.reviewing()
+    assert d.app.active_path() == want
+    let b = d.app.bench_ix(d.app.space_id()) ?? 0u64
+    assert !d.app.benches[b].tabs[0u64].preview
+
+    // Escape closes Quick Open without changing active file.
+    d.keys("alt+p")
+    assert d.app.top is .Quick
+    d.typing("readme")
+    d.keys("esc")
+    assert d.app.top is .None
+    assert d.app.active_path() == want
+}
+
+test "quick open mouse pick, empty state, and 40-item cap" {
+    let d = desk_on("/work/demo")
+    let files = Vec.with_capacity<str>(60u64)
+    for i in 0u64..60u64 { files.push("src/file_${i}.ts") }
+    d.app.on_done(d.app.space_id(), .Files, d.app.cwd(), .Files(move files))
+
+    d.keys("alt+p")
+    assert d.app.quick.items.len() == 40u64
+
+    // Clicking a row opens it.
+    d.click_on("src/file_3.ts")
+    d.draw()
+    assert d.app.top is .None
+    assert d.app.active_path() == "src/file_3.ts"
+
+    // Non-matching query shows empty message.
+    d.keys("alt+p")
+    d.typing("no_such_file_xyz")
+    assert d.app.quick.items.is_empty()
+    assert d.shows("No matching files")
+
+    // Clicking outside the palette closes it.
+    d.tap(10.0, 10.0, 0u32, 1u32)
+    assert d.app.top is .None
+}

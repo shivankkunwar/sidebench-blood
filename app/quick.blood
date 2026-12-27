@@ -1,9 +1,189 @@
 /// Quick open: find a file by a few letters of its name.
 namespace sidebench
-pub struct Quick { at: u32 }
-pub fn Quick.new() -> Quick { Quick { at: 0u32 } }
-pub fn App.open_quick(mut m: App) { m.ensure_files(false); m.top = .Quick; m.fields[FieldId.Quick.ix()].put(""); m.focus_on(.Field(.Quick)); m.quick_changed() }
-pub fn view_quick(m: App, mut f: Frame) {}
-pub fn App.quick_changed(mut m: App) { m.dirty = true }
-pub fn App.move_quick(mut m: App, down: bool) { m.dirty = true }
-pub fn App.pick_quick(mut m: App, row: u32) { m.close_top() }
+
+pub struct Quick {
+    at: u32
+    items: Vec<str>
+}
+
+const QUICK_LIMIT: u64 = 40
+const QUICK_ROW_H: f32 = 28.0
+const QUICK_MAX_RES_H: f32 = 320.0
+
+pub fn Quick.new() -> Quick {
+    Quick { at: 0u32, items: Vec.new<str>() }
+}
+
+/// Linear-time fuzzy scorer matching `QuickOpen.vue` (scaled by 10 to avoid float rounding).
+/// Returns > 0 on a qualifying match, or <= 0 otherwise.
+pub fn fuzzy_score(needle: str, haystack: str) -> i64 {
+    let qb_raw: [u8] = needle
+    let sb: [u8] = haystack
+    if qb_raw.len == 0u64 { return 10i64 }
+    let qb = Vec.with_capacity<u8>(qb_raw.len)
+    for k in 0u64..qb_raw.len { qb.push(lower(qb_raw[k])) }
+    fuzzy_score_lower(qb.view_of(), sb)
+}
+
+fn fuzzy_score_lower(qb: [u8], sb: [u8]) -> i64 {
+    if qb.len == 0u64 { return 10i64 }
+    let base_start = 0u64
+    let k = sb.len
+    while k > 0u64 {
+        k -= 1u64
+        if sb[k] == 47u8 { base_start = k + 1u64; break }
+    }
+    let qi = 0u64
+    let score = 0i64
+    let run = 0i64
+    let i = 0u64
+    while i < sb.len && qi < qb.len {
+        if lower(sb[i]) == qb[qi] {
+            qi += 1u64
+            run += 1i64
+            score += 10i64 + run * 6i64
+            if i == 0u64 || sb[i - 1u64] == 47u8 || sb[i - 1u64] == 45u8 || sb[i - 1u64] == 95u8 {
+                score += 12i64
+            }
+            if i >= base_start { score += 8i64 }
+        } else {
+            run = 0i64
+        }
+        i += 1u64
+    }
+    if qi == qb.len { score * 10i64 - sb.len.to_i64() } else { -1i64 }
+}
+
+pub fn App.open_quick(mut m: App) {
+    m.ensure_files(false)
+    m.top = .Quick
+    m.fields[FieldId.Quick.ix()].put("")
+    m.scroll_to(.Quick, 0.0)
+    m.focus_on(.Field(.Quick))
+    m.quick_changed()
+}
+
+pub fn App.quick_changed(mut m: App) {
+    m.quick.items.clear()
+    m.quick.at = 0u32
+    m.scroll_to(.Quick, 0.0)
+    let r = m.repo_ix(m.space_id()) ?? m.repos.len()
+    if r == m.repos.len() { m.dirty = true; return }
+    if m.repos[r].files is .Some(files) {
+        let q = m.fields[FieldId.Quick.ix()].text().trim().clone()
+        if q.is_empty() {
+            let n = std.num.min(QUICK_LIMIT, files.len())
+            for i in 0u64..n { m.quick.items.push(files[i].clone()) }
+        } else {
+            let qb_raw: [u8] = q
+            let qb = Vec.with_capacity<u8>(qb_raw.len)
+            for k in 0u64..qb_raw.len { qb.push(lower(qb_raw[k])) }
+            let scored = Vec.new<(i64, u32)>()
+            for i in 0u64..files.len() {
+                let sb: [u8] = files[i]
+                let sc = fuzzy_score_lower(qb.view_of(), sb)
+                if sc > 0i64 { scored.push((sc, i.to_u32())) }
+            }
+            scored.sort_by { (a: (i64, u32), b: (i64, u32)) -> Ordering =>
+                if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) }
+            }
+            let n = std.num.min(QUICK_LIMIT, scored.len())
+            for i in 0u64..n { m.quick.items.push(files[scored[i].1.to_u64()].clone()) }
+        }
+    }
+    m.dirty = true
+}
+
+pub fn App.move_quick(mut m: App, down: bool) {
+    let n = m.quick.items.len()
+    if n == 0u64 { return }
+    if down {
+        if m.quick.at.to_u64() + 1u64 < n { m.quick.at += 1u32 }
+    } else if m.quick.at > 0u32 {
+        m.quick.at -= 1u32
+    }
+    let top = 4.0 + m.quick.at.to_f32() * QUICK_ROW_H
+    let bot = top + QUICK_ROW_H
+    let cur = m.scroll[ScrollId.Quick.ix()]
+    if top < cur {
+        m.scroll_to(.Quick, top)
+    } else if bot > cur + QUICK_MAX_RES_H {
+        m.scroll_to(.Quick, bot - QUICK_MAX_RES_H)
+    }
+    m.dirty = true
+}
+
+pub fn App.pick_quick(mut m: App, row: u32) {
+    let i = row.to_u64()
+    if i >= m.quick.items.len() {
+        m.close_top()
+        return
+    }
+    let path = m.quick.items[i].clone()
+    m.close_top()
+    m.show_file(path, 0u32)
+}
+
+pub fn view_quick(m: App, mut f: Frame) {
+    let _ = f.spot(ui.Rect.new(0.0, 0.0, m.w, m.h), .CloseTop, "")
+    f.fill(0.0, 0.0, m.w, m.h, rgb(0x000000, 0.55))
+
+    let w = std.f32.min(560.0, m.w * 0.9)
+    let count = m.quick.items.len()
+    let res_h = if count == 0u64 {
+        44.0
+    } else {
+        std.f32.min(QUICK_MAX_RES_H, 8.0 + count.to_f32() * QUICK_ROW_H)
+    }
+    let h = 41.0 + res_h
+    let r = ui.Rect.new(snap((m.w - w) / 2.0), 72.0, w, h)
+
+    f.lift()
+    shadow(mut f, r, 10.0)
+    f.boxed(r, 10.0, rgb(RAIL), veil(LINE_STRONG))
+    let _ = f.spot(r, .Block, "")
+
+    // Input box inset slightly so its square clip never touches the 10px rounded corners.
+    let inp_r = ui.Rect.new(r.x + 6.0, r.y + 2.0, w - 12.0, 37.0)
+    let look = FieldLook { pad: 8.0, ..field_look(.Quick) }
+    f.field(inp_r, m.fields[FieldId.Quick.ix()], .Quick, m.field_on(.Quick), m.blink, look)
+    f.fill(r.x + 1.0, r.y + 40.0, w - 2.0, 1.0, veil(LINE))
+
+    // Results list
+    let res_r = ui.Rect.new(r.x + 1.0, r.y + 41.0, w - 2.0, res_h)
+    if count == 0u64 {
+        let _ = f.text(res_r.x, res_r.y, res_r.w, res_r.h, "No matching files", ink(MUTED, 12.0).centered())
+        return
+    }
+
+    let content_h = 8.0 + count.to_f32() * QUICK_ROW_H
+    let off = f.scroll(res_r, .Quick, m.scroll[ScrollId.Quick.ix()], content_h)
+    let first = std.f32.floor(std.f32.max(0.0, off - 4.0) / QUICK_ROW_H).to_u64()
+    let last = std.num.min(count, std.f32.ceil(std.f32.max(0.0, off + res_r.h - 4.0) / QUICK_ROW_H).to_u64() + 1u64)
+
+    for i in first..last {
+        let path = m.quick.items[i]
+        let ry = res_r.y + 4.0 + i.to_f32() * QUICK_ROW_H - off
+        let row_r = ui.Rect.new(r.x + 5.0, ry, w - 10.0, QUICK_ROW_H)
+        let _ = f.spot(row_r, .Quick(i.to_u32()), path, .Pointer)
+        let active = i.to_u32() == m.quick.at
+        if active { f.round(row_r, 6.0, rgb(HOVER)) }
+
+        let slash = path.rfind("/") ?? path.len()
+        let name = if slash == path.len() { path } else { path[slash + 1u64..path.len()] }
+        let dir = if slash == path.len() { "" } else { path[0u64..slash] }
+
+        let tx = row_r.x + 10.0
+        let max_w = std.f32.max(0.0, row_r.w - 20.0)
+        let ni = ink(if active { INK } else { INK_2 }, 12.0, .Mono)
+        let nw = f.text(tx, ry, max_w, QUICK_ROW_H, name, ni)
+        if !dir.is_empty() {
+            let dx = tx + nw + 10.0
+            let rem = row_r.x + row_r.w - 10.0 - dx
+            if rem > 12.0 {
+                let _ = f.text(dx, ry, rem, QUICK_ROW_H, dir, ink(MUTED, 11.0, .Mono))
+            }
+        }
+    }
+    f.unclip()
+}

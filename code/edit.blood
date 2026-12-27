@@ -1594,8 +1594,8 @@ pub fn word_completions(b: Buffer, path: str, limit: u64) -> Vec<str> {
                 if !is_word_char(d2.c) { break }
                 pos += d2.len
             }
-            // Skip the incomplete word currently under the caret.
-            if li == head.line && w_start == prefix_start && pos == head.col.to_u64() {
+            // Skip the word the caret is in.
+            if li == head.line && w_start == prefix_start {
                 continue
             }
             let w_len: u64 = pos - w_start

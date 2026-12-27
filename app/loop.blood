@@ -40,20 +40,21 @@ struct Run {
 
 fn bind_fonts(mut sh: ui.Window, dir: str, headless: bool) -> (TermFont, Gauge) needs { ui.WindowHost, std.sys.Fs } {
     let family = ""
-    for f in ["Cascadia Mono", "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono"] {
+    for f in ["JetBrains Mono", "Cascadia Mono", "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono"] {
         if sh.font(FACE_MONO, f, 0u8) { family = f.clone(); break }
     }
     let base = if family.is_empty() { ui.FACE_MONO } else { FACE_MONO }
     let bold = if !family.is_empty() && sh.font(ui.FACE_USER, family, 3u8) { ui.FACE_USER } else { base }
-    let italic = if style(mut sh, ui.FACE_USER + 1u8, ["Cascadia-Mono-Italic", "CascadiaMono-Italic", "Consolas-Italic", "SFMono-RegularItalic", "Menlo-Italic", "DejaVuSansMono-Oblique"]) { ui.FACE_USER + 1u8 } else { base }
-    let both = if style(mut sh, ui.FACE_USER + 2u8, ["Cascadia-Mono-Bold-Italic", "CascadiaMono-BoldItalic", "Consolas-BoldItalic", "SFMono-BoldItalic", "Menlo-BoldItalic", "DejaVuSansMono-BoldOblique"]) { ui.FACE_USER + 2u8 } else { bold }
+    let italic = if style(mut sh, ui.FACE_USER + 1u8, ["JetBrainsMono-Italic", "Cascadia-Mono-Italic", "CascadiaMono-Italic", "Consolas-Italic", "SFMono-RegularItalic", "Menlo-Italic", "DejaVuSansMono-Oblique"]) { ui.FACE_USER + 1u8 } else { base }
+    let both = if style(mut sh, ui.FACE_USER + 2u8, ["JetBrainsMono-BoldItalic", "Cascadia-Mono-Bold-Italic", "CascadiaMono-BoldItalic", "Consolas-BoldItalic", "SFMono-BoldItalic", "Menlo-BoldItalic", "DejaVuSansMono-BoldOblique"]) { ui.FACE_USER + 2u8 } else { bold }
     // The icons are a small font inside the program; the host loads fonts from files.
     let path = std.path.join_in(std.path.host_flavor(), dir, "icons-${ICON_FONT.len()}.ttf")
     if !is_file(path) {
         try { std.sys.Fs.write_atomic(path, std.enc.base64_decode_vec(std.bytes.of_str(ICON_FONT).view_of(), .Standard)?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => {} }
     }
     let icons = if sh.font(FACE_ICON, path, 0u8) { FACE_ICON } else { ui.FACE_REGULAR }
-    (TermFont { m: cell_metrics(sh, base, headless), face: base, bold, italic, bold_italic: both }, Gauge.measured(sh, base, icons))
+    let font = TermFont { m: cell_metrics(sh, base, headless), face: base, bold, italic, bold_italic: both }
+    (font, Gauge.measured(sh, font, icons))
 }
 
 fn style(mut sh: ui.Window, slot: u8, names: [str]) -> bool needs { ui.WindowHost } {
@@ -205,6 +206,7 @@ fn Run.main_loop(mut r: Run, shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShare
             }
         }
         r.desk.app.tick(now)
+        r.desk.pull()
         r.carry_out(shared, waker, asks)
         r.present(now, began)
         if auto && r.drawn {

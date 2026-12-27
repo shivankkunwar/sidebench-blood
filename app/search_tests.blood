@@ -1,0 +1,155 @@
+/// Tests for Search in Files.
+namespace sidebench
+
+test "search_match_ranges finds case-insensitive non-overlapping UTF-8 safe matches" {
+    let r1 = search_match_ranges("Hello world HELLO", "hello")
+    assert r1.len() == 2u64
+    assert r1[0u64] == (0u64, 5u64)
+    assert r1[1u64] == (12u64, 17u64)
+
+    let r2 = search_match_ranges("aaaa", "aa")
+    assert r2.len() == 2u64
+    assert r2[0u64] == (0u64, 2u64)
+    assert r2[1u64] == (2u64, 4u64)
+
+    let r3 = search_match_ranges("café Foo café", "foo")
+    assert r3.len() == 1u64
+    let (a, b) = r3[0u64]
+    assert "café Foo café"[a..b] == "Foo"
+
+    assert search_match_ranges("hello", "").is_empty()
+}
+
+test "search debounces 120 ms and drops stale answers via seq" {
+    let d = desk_on("/work/demo")
+    d.keys("alt+shift+f")
+    let _ = d.asked()
+
+    let t0 = d.app.now
+    d.typing("foo")
+    assert d.app.search_deadline() == t0 + 120_000_000u64
+
+    // At +60 ms, no job yet; typing another char pushes deadline out to +180 ms.
+    d.app.tick(t0 + 60_000_000u64)
+    assert d.asked().is_empty()
+    d.typing("bar")
+    assert d.app.search_deadline() == t0 + 180_000_000u64
+
+    // At +150 ms, still waiting.
+    d.app.tick(t0 + 150_000_000u64)
+    assert d.asked().is_empty()
+
+    // At +180 ms, fires job with limit 200.
+    d.app.tick(t0 + 180_000_000u64)
+    d.draw()
+    assert d.shows("Searching…")
+    let jobs = d.asked()
+    assert jobs.len() == 1u64
+    assert jobs[0u64] == .Search { query: "foobar", limit: 200u64 }
+    let seq1 = d.app.search.seq
+
+    // Start a second search before the first returns.
+    d.typing("2")
+    d.app.tick(t0 + 320_000_000u64)
+    let _ = d.asked()
+    let seq2 = d.app.search.seq
+    assert seq2 > seq1
+
+    // Late answer from seq1 must be dropped.
+    let stale: Vec<core.SearchHit> = [
+        core.SearchHit { path: "old.rs", line: 1u32, col: 1u32, preview: "foobar" },
+    ]
+    d.app.on_done(d.app.space_id(), .Search { seq: seq1 }, d.app.cwd(), .Hits { query: "foobar", hits: move stale })
+    assert d.app.search.loading
+    assert d.app.search.hits.is_empty()
+
+    // Fresh answer from seq2 is accepted.
+    let fresh: Vec<core.SearchHit> = [
+        core.SearchHit { path: "new.rs", line: 7u32, col: 1u32, preview: "foobar2" },
+    ]
+    d.app.on_done(d.app.space_id(), .Search { seq: seq2 }, d.app.cwd(), .Hits { query: "foobar2", hits: move fresh })
+    d.draw()
+    assert !d.app.search.loading
+    assert d.shows("1 results in 1 files")
+    assert d.shows("new.rs")
+}
+
+test "search groups results, collapses groups, and opens file at line" {
+    let d = desk_on("/work/demo")
+    d.keys("alt+shift+f")
+    d.typing("needle")
+    let t = d.app.search_deadline()
+    d.app.tick(t)
+    let _ = d.asked()
+    let seq = d.app.search.seq
+
+    let hits: Vec<core.SearchHit> = [
+        core.SearchHit { path: "src/a.rs", line: 10u32, col: 5u32, preview: "let needle = 1" },
+        core.SearchHit { path: "src/a.rs", line: 25u32, col: 1u32, preview: "use NEEDLE here" },
+        core.SearchHit { path: "lib/b.ts", line: 4u32, col: 2u32, preview: "export needle" },
+    ]
+    d.app.on_done(d.app.space_id(), .Search { seq }, d.app.cwd(), .Hits { query: "needle", hits: move hits })
+    d.draw()
+
+    assert d.shows("3 results in 2 files")
+    assert d.app.search.groups.len() == 2u64
+    assert d.app.search.rows.len() == 5u64
+
+    // Collapse first group (src/a.rs).
+    d.click_on("src/a.rs")
+    d.draw()
+    assert d.app.search.rows.len() == 3u64
+    assert !d.shows("NEEDLE")
+    assert d.shows("export ")
+
+    // Expand it again and click line 25.
+    d.click_on("src/a.rs")
+    d.draw()
+    assert d.app.search.rows.len() == 5u64
+    d.click_on("src/a.rs:25")
+    d.draw()
+
+    assert d.app.active_path() == "src/a.rs"
+    let b = d.app.bench_ix(d.app.space_id()) ?? 0u64
+    assert d.app.benches[b].tabs[0u64].line == 25u32
+    assert !d.app.benches[b].tabs[0u64].preview
+}
+
+test "search empty state, clear button, 200 cap, and space change rerun" {
+    let d = desk_on("/work/one")
+    d.keys("alt+shift+f")
+    d.typing("nothing")
+    d.app.tick(d.app.search_deadline())
+    let _ = d.asked()
+    let seq = d.app.search.seq
+
+    d.app.on_done(d.app.space_id(), .Search { seq }, d.app.cwd(), .Hits { query: "nothing", hits: Vec.new<core.SearchHit>() })
+    d.draw()
+    assert d.shows("0 results in 0 files")
+    assert d.shows("No results found.")
+
+    // Cap at 200 hits even if a backend returned more.
+    let many = Vec.with_capacity<core.SearchHit>(250u64)
+    for i in 0u64..250u64 {
+        many.push(core.SearchHit { path: "f.rs", line: (i + 1u64).to_u32(), col: 1u32, preview: "nothing" })
+    }
+    d.app.on_done(d.app.space_id(), .Search { seq }, d.app.cwd(), .Hits { query: "nothing", hits: move many })
+    assert d.app.search.hits.len() == 200u64
+
+    // Switching space reruns search in the new space immediately.
+    d.app.apply(.AddSpace { name: "two", cwd: "/work/two" })
+    let jobs = d.asked()
+    let saw_search = false
+    for j in jobs {
+        if j == (core.Job.Search { query: "nothing", limit: 200u64 }) { saw_search = true }
+    }
+    assert saw_search
+
+    // Clear button empties query and results.
+    d.draw()
+    d.click_on("Clear search")
+    d.draw()
+    assert d.app.fields[FieldId.Search.ix()].text().is_empty()
+    assert d.app.search.hits.is_empty()
+    assert !d.shows("No results found.")
+}

@@ -1,10 +1,50 @@
 namespace code
 
-/// Literal search query matching CodeMirror's search panel (Ctrl+F).
+/// What to look for: plain text, or a pattern when `re` is set.
 pub struct Query {
     pub text: str = "",
     pub case_sensitive: bool = false,
     pub whole_word: bool = false,
+    pub re: Option<regex.PcreMatcher> = .None,
+}
+
+/// A query for a regular expression, matched inside single lines. `.None` when the pattern has a mistake.
+pub fn Query.pattern(text: str, case_sensitive: bool, whole_word: bool) -> Option<Query> {
+    let re = try { regex.compile_pcre_with(text, regex.PcreOptions { case_insensitive: !case_sensitive, multi_line: true })? } catch { regex.Refused { .. } => return .None }
+    .Some(Query { text: text.clone(), case_sensitive, whole_word, re: .Some(move re) })
+}
+
+/// Plain text as typed in a search box: `\\n`, `\\r`, `\\t` and `\\\\` stand for the characters they name.
+pub fn unquote(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let d = if c == 92u8 && i + 1u64 < s.len() { s.byte(i + 1u64) } else { 0u8 }
+        let to = if d == 110u8 { 10u8 } else if d == 114u8 { 13u8 } else if d == 116u8 { 9u8 } else if d == 92u8 { 92u8 } else { 0u8 }
+        if to == 0u8 { out.push_byte(c); i += 1u64 } else { out.push_byte(to); i += 2u64 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What replaces one match. A pattern may refer to its groups: `$$1`, `$$&`; `$$$$` is a dollar sign.
+priv fn replacement(q: Query, line: str, lo: u64, with: str) -> str {
+    let .Some(re) = q.re else { return with.clone() }
+    if !with.contains("$$") { return with.clone() }
+    let .Some(groups) = re.captures_at(line, lo) else { return with.clone() }
+    let hay: [u8] = line
+    let out = std.bytes.Bytes.with_capacity(with.len())
+    let i = 0u64
+    while i < with.len() {
+        let c = with.byte(i)
+        let d = if c == 36u8 && i + 1u64 < with.len() { with.byte(i + 1u64) } else { 0u8 }
+        let n = if d == 38u8 { 0u64 } else if d >= 49u8 && d <= 57u8 { (d - 48u8).to_u64() } else { 99u64 }
+        if d == 36u8 { out.push_byte(36u8); i += 2u64 }
+        else if n < groups.len() { if groups[n] is .Some(g) { out.push_bytes(hay[g.lo..g.hi]) }; i += 2u64 }
+        else { out.push_byte(c); i += 1u64 }
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 /// One search match on a single line (half-open byte range).
@@ -69,6 +109,17 @@ priv fn find_on_line(line: str, from: u64, q: Query) -> Option<(u64, u64)> {
     let nlen: u64 = q.text.len()
     let llen: u64 = line.len()
     if nlen == 0u64 || from > llen { return .None }
+
+    if q.re is .Some(re) {
+        let cur = from
+        while cur <= llen {
+            let .Some(s) = re.find_at(line, cur) else { return .None }
+            if s.hi > s.lo && (!q.whole_word || check_whole_word(line, s.lo, s.hi)) { return .Some((s.lo, s.hi)) }
+            if s.lo >= llen { return .None }
+            cur = std.text.next_grapheme(line, s.lo)
+        }
+        return .None
+    }
 
     if q.case_sensitive {
         let cur: u64 = from
@@ -342,6 +393,7 @@ priv fn selection_matches_query(b: Buffer, s: Sel, q: Query) -> bool {
     if !q.text.contains("\n") && !q.text.contains("\r") {
         if lo.line != hi.line { return false }
         let ln: view str = b.line(lo.line)
+        if q.re is .Some(_) { return if find_on_line(ln, lo.col.to_u64(), q) is .Some((s, e)) { s == lo.col.to_u64() && e == hi.col.to_u64() } else { false } }
         let .Some(end) = match_at(ln, lo.col.to_u64(), q.text, q.case_sensitive) else { return false }
         if end != hi.col.to_u64() { return false }
         return !q.whole_word || check_whole_word(ln, lo.col.to_u64(), end)
@@ -363,7 +415,8 @@ pub fn replace_next(mut b: Buffer, q: Query, with: str) -> bool {
         found
     }
 
-    let end_p: Pos = b.replace_range(target.0, target.1, with)
+    let put = replacement(q, b.line(target.0.line), target.0.col.to_u64(), with)
+    let end_p: Pos = b.replace_range(target.0, target.1, put)
     // Advance selection to the next match after the replacement if one exists outside it.
     match find_match_pos(b, q, end_p, false, true) {
         .Some((nlo, nhi)) if nlo >= end_p || nhi <= target.0 => {
@@ -403,6 +456,9 @@ pub fn replace_every(mut b: Buffer, q: Query, with: str) -> u32 {
     if matches.is_empty() { return 0u32 }
     let count: u32 = matches.len().to_u32()
 
+    let puts: Vec<str> = []
+    for m in matches { puts.push(replacement(q, b.line(m.0.line), m.0.col.to_u64(), with)) }
+
     let before_sels: Vec<Sel> = b.sels.clone()
     let before_main: u64 = b.main_idx
     let edits: Vec<RawEdit> = []
@@ -413,7 +469,7 @@ pub fn replace_every(mut b: Buffer, q: Query, with: str) -> u32 {
     while i > 0u64 {
         i -= 1u64
         let (lo, hi) = matches[i]
-        let ep: Pos = buf_exec_edit(mut b, lo, hi, with, mut edits)
+        let ep: Pos = buf_exec_edit(mut b, lo, hi, puts[i], mut edits)
         if i == 0u64 { last_end = ep }
     }
 

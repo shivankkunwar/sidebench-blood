@@ -1,16 +1,923 @@
 /// The commit graph with branches, remotes and commit menus.
 namespace sidebench
-@derive(Copy, Eq, Show) pub enum GraphAct { Toggle, Row(u32) }
-pub struct Graph { open: bool }
-pub fn Graph.new() -> Graph { Graph { open: true } }
-pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) { let _ = f.text(r.x + 20.0, r.y, r.w, 22.0, "GRAPH", ink(0xCCCCCC, 11.0)) }
-pub fn App.graph_act(mut m: App, a: GraphAct) { m.dirty = true }
+
+@derive(Copy, Eq, Show) pub enum GraphAct {
+    Toggle,
+    Row(u32),
+    OpenFile(u32),
+    BranchToggle,
+    SwitchBranch(u32),
+    GoHead,
+    FilterToggle,
+    Fetch,
+    Pull,
+    Push,
+    Refresh,
+}
+
+const G_ROW_H: f32 = 22.0
+const G_MID: f32 = 11.0
+const LANE_STEP: f32 = 12.0
+const LANE_PAD: f32 = 10.0
+
+@derive(Copy, Eq, Show) pub enum GraphRowKind { Commit, File, Note }
+
+/// One visible row in the flattened graph list.
+@derive(Copy, Eq, Show) pub struct GraphItem {
+    kind: GraphRowKind
+    /// Index into the active repo's `commits` Vec.
+    commit_ix: u32
+    /// For File: index into that commit's cached files; for Note: 0 = Loading, 1 = Empty.
+    sub_ix: u32
+    /// True if Commit is expanded, or if File is the last file in its commit.
+    flag: bool
+}
+
+pub struct CommitFilesEntry {
+    hash: str
+    files: Vec<core.CommitFile>
+}
+
+pub struct Graph {
+    open: bool
+    filter_open: bool
+    branch_open: bool
+    expanded: Vec<str>
+    files_cache: Vec<CommitFilesEntry>
+    pending_files: Vec<str>
+    selected: str
+    open_first_hash: str
+    /// Precomputed flat row list (rebuilt only when commits, filter, or expansion change).
+    rows: Vec<GraphItem>
+    max_lane: u32
+    head_lane: u32
+    head_row: i32
+}
+
+pub fn Graph.new() -> Graph {
+    Graph {
+        open: true,
+        filter_open: false,
+        branch_open: false,
+        expanded: Vec.new<str>(),
+        files_cache: Vec.new<CommitFilesEntry>(),
+        pending_files: Vec.new<str>(),
+        selected: "",
+        open_first_hash: "",
+        rows: Vec.new<GraphItem>(),
+        max_lane: 0u32,
+        head_lane: 0u32,
+        head_row: -1i32,
+    }
+}
+
+/// Five lane colours matching GitGraph.vue.
+fn lane_hex(lane: u32) -> u32 {
+    match lane % 5u32 {
+        0u32 => 0x3794FFu32,
+        1u32 => 0x73C991u32,
+        2u32 => 0xE2C08Du32,
+        3u32 => 0xC586C0u32,
+        _ => 0xF14C4Cu32,
+    }
+}
+
+fn lane_x(svg_x: f32, lane: u32) -> f32 { svg_x + LANE_PAD + lane.to_f32() * LANE_STEP }
+
+fn graph_status_color(st: u8) -> u32 {
+    match st {
+        77u8 => 0xE2C08Du32, // M
+        65u8 => 0x73C991u32, // A
+        82u8 => 0x73C991u32, // R
+        68u8 => 0xC74E39u32, // D
+        _ => 0xCCCCCCu32,
+    }
+}
+
+fn clean_ref(name: str) -> str {
+    if name.starts_with("tag:") {
+        let rest = name[4u64..name.len()].trim()
+        rest.clone()
+    } else {
+        name.clone()
+    }
+}
+
+/// 0 = head, 1 = tag, 2 = remote, 3 = local
+fn ref_kind(name: str, current_branch: str, branches: Vec<core.BranchInfo>) -> u8 {
+    if (!current_branch.is_empty() && name == current_branch) || name == "HEAD" { return 0u8 }
+    if name.starts_with("tag:") { return 1u8 }
+    for b in branches { if b.name == name { return 3u8 } }
+    if name.contains("/") { 2u8 } else { 3u8 }
+}
+
+fn ref_icon(kind: u8) -> u32 {
+    match kind {
+        0u8 => IC_TARGET,
+        1u8 => IC_TAG,
+        2u8 => IC_CLOUD,
+        _ => IC_BRANCH,
+    }
+}
+
+fn commit_tooltip(c: core.CommitRow) -> str {
+    let out = "${c.author}, ${c.relative_time}\n\n${c.subject}\n\n${c.short_hash}"
+    if !c.refs.is_empty() {
+        out.push("\n")
+        for i in 0u64..c.refs.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(clean_ref(c.refs[i]))
+        }
+    }
+    out
+}
+
+fn has_str(v: Vec<str>, s: str) -> bool {
+    for x in v { if x == s { return true } }
+    false
+}
+
+fn find_files_ix(cache: Vec<CommitFilesEntry>, hash: str) -> Option<u64> {
+    for i in 0u64..cache.len() {
+        if cache[i].hash == hash { return .Some(i) }
+    }
+    .None
+}
+
+fn commit_matches(c: core.CommitRow, q: str) -> bool {
+    if std.text.ascii_lower_str(c.subject).contains(q) { return true }
+    if std.text.ascii_lower_str(c.author).contains(q) { return true }
+    if std.text.ascii_lower_str(c.short_hash).contains(q) { return true }
+    for rf in c.refs {
+        if std.text.ascii_lower_str(rf).contains(q) { return true }
+    }
+    false
+}
+
+/// Recompute filtered rows, max lane and HEAD index when commits, filter, or expansion change.
+pub fn App.graph_rebuild(mut m: App) {
+    m.graph.rows.clear()
+    m.graph.max_lane = 0u32
+    m.graph.head_lane = 0u32
+    m.graph.head_row = -1i32
+
+    let rix = m.repo_ix(m.space_id()) ?? return
+    let .Some(commits) = m.repos[rix].commits else { return }
+
+    let q = std.text.ascii_lower_str(m.fields[FieldId.Filter.ix()].text().trim())
+    let filtering = !q.is_empty()
+
+    for i in 0u64..commits.len() {
+        let c = commits[i]
+        if c.is_head { m.graph.head_lane = c.lane }
+        if filtering && !commit_matches(c, q) { continue }
+
+        m.graph.max_lane = std.num.max(m.graph.max_lane, c.lane)
+        for l in c.incoming_lanes { m.graph.max_lane = std.num.max(m.graph.max_lane, l) }
+        for l in c.pass_lanes { m.graph.max_lane = std.num.max(m.graph.max_lane, l) }
+        for l in c.parent_lanes { m.graph.max_lane = std.num.max(m.graph.max_lane, l) }
+
+        let open = has_str(m.graph.expanded, c.hash)
+        if c.is_head { m.graph.head_row = m.graph.rows.len().to_i32() }
+        m.graph.rows.push(GraphItem { kind: .Commit, commit_ix: i.to_u32(), sub_ix: 0u32, flag: open })
+        if !open { continue }
+
+        if find_files_ix(m.graph.files_cache, c.hash) is .Some(ci) {
+            let n = m.graph.files_cache[ci].files.len()
+            if n == 0u64 {
+                m.graph.rows.push(GraphItem { kind: .Note, commit_ix: i.to_u32(), sub_ix: 1u32, flag: true })
+            } else {
+                for fi in 0u64..n {
+                    m.graph.rows.push(GraphItem { kind: .File, commit_ix: i.to_u32(), sub_ix: fi.to_u32(), flag: fi + 1u64 == n })
+                }
+            }
+        } else {
+            m.graph.rows.push(GraphItem { kind: .Note, commit_ix: i.to_u32(), sub_ix: 0u32, flag: true })
+        }
+    }
+    m.dirty = true
+}
+
+fn graph_ico_btn(mut f: Frame, x: f32, y: f32, glyph: u32, tip: str, act: Act, active: bool, disabled: bool) {
+    let r = ui.Rect.new(x, y, 22.0, 22.0)
+    let hot = f.spot(r, act, tip)
+    if (hot && !disabled) || active { f.round(r, 5.0, rgb(0x5A5D5E, 0.31)) }
+    f.icon(x, y, 22.0, 22.0, glyph, 16.0, rgb(0xCCCCCC, if disabled { 0.4 } else { 1.0 }))
+}
+
+fn draw_top_curve(mut f: Frame, svg_x: f32, ry: f32, from: u32, to: u32) {
+    let x1 = lane_x(svg_x, from)
+    let x2 = lane_x(svg_x, to)
+    let col = rgb(lane_hex(from))
+    if from == to {
+        f.line(x1, ry, x2, ry + G_MID, 1.5, col)
+    } else {
+        f.curve([x1, ry, x1, ry + G_MID * 0.6, x2, ry + G_MID * 0.4, x2, ry + G_MID], 1.5, col)
+    }
+}
+
+fn draw_bottom_curve(mut f: Frame, svg_x: f32, ry: f32, from: u32, to: u32) {
+    let x1 = lane_x(svg_x, from)
+    let x2 = lane_x(svg_x, to)
+    let col = rgb(lane_hex(to))
+    if from == to {
+        f.line(x1, ry + G_MID, x2, ry + G_ROW_H, 1.5, col)
+    } else {
+        f.curve([x1, ry + G_MID, x1, ry + G_MID * 1.6, x2, ry + G_MID * 1.4, x2, ry + G_ROW_H], 1.5, col)
+    }
+}
+
+fn draw_through_curve(mut f: Frame, svg_x: f32, ry: f32, from: u32, to: u32) {
+    let x1 = lane_x(svg_x, from)
+    let x2 = lane_x(svg_x, to)
+    let col = rgb(lane_hex(to))
+    if from == to {
+        f.line(x1, ry, x2, ry + G_ROW_H, 1.5, col)
+    } else {
+        f.curve([x1, ry, x1, ry + G_MID, x2, ry + G_MID, x2, ry + G_ROW_H], 1.5, col)
+    }
+}
+
+fn draw_dashed_v(mut f: Frame, x: f32, y0: f32, y1: f32, col: ui.Color) {
+    let y = y0
+    while y < y1 {
+        let ny = std.f32.min(y1, y + 2.0)
+        f.line(x, y, x, ny, 1.4, col)
+        y += 4.0
+    }
+}
+
+fn has_u32(v: Vec<u32>, x: u32) -> bool {
+    for a in v { if a == x { return true } }
+    false
+}
+
+pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
+    let rix = m.repo_ix(m.space_id()) ?? m.repos.len()
+    let branch = ""
+    let ahead = 0u32
+    let behind = 0u32
+    let dirty_count = 0u64
+    let is_repo = false
+    if rix < m.repos.len() {
+        if m.repos[rix].status is .Some(st) {
+            is_repo = st.is_repo
+            branch = st.branch.clone()
+            ahead = st.ahead
+            behind = st.behind
+            dirty_count = st.files.len()
+        }
+    }
+
+    // Title bar (22px)
+    let bar = ui.Rect.new(r.x, r.y, r.w, G_ROW_H)
+    f.fill(r.x, r.y, r.w, 1.0, veil(LINE))
+    let _ = f.spot(bar, .Graph(.Toggle), "Graph")
+    f.icon(r.x + 4.0, r.y, 16.0, G_ROW_H, if m.graph.open { IC_DOWN } else { IC_RIGHT }, 16.0, rgb(0xCCCCCC))
+    let tw = f.text(r.x + 22.0, r.y, 64.0, G_ROW_H, "GRAPH", ink(0xCCCCCC, 11.0, .Semi))
+
+    // Right toolbar: Refresh, Push, Pull, Fetch, Filter, Go to HEAD, Branch
+    let tx = r.x + r.w - 8.0
+    tx -= 22.0
+    graph_ico_btn(mut f, tx, r.y, IC_REFRESH, "Refresh", .Graph(.Refresh), false, false)
+    tx -= 23.0
+    graph_ico_btn(mut f, tx, r.y, IC_PUSH, "Push", .Graph(.Push), false, m.git_busy || !is_repo)
+    tx -= 23.0
+    graph_ico_btn(mut f, tx, r.y, IC_PULL, "Pull", .Graph(.Pull), false, m.git_busy || !is_repo)
+    tx -= 23.0
+    graph_ico_btn(mut f, tx, r.y, IC_FETCH, "Fetch", .Graph(.Fetch), false, m.git_busy || !is_repo)
+    tx -= 23.0
+    graph_ico_btn(mut f, tx, r.y, IC_SEARCH, "Filter", .Graph(.FilterToggle), m.graph.filter_open, false)
+    tx -= 23.0
+    graph_ico_btn(mut f, tx, r.y, IC_TARGET, "Go to Current History Item", .Graph(.GoHead), false, false)
+
+    // Branch button
+    let left_limit = r.x + 22.0 + tw + 2.0
+    let max_bw = std.f32.min(120.0, std.f32.max(0.0, tx - 2.0 - left_limit))
+    if max_bw >= 24.0 {
+        let blabel = if branch.is_empty() { "—" } else { branch.clone() }
+        let bi = ink(0xCCCCCC, 12.0)
+        let abi = ink(0x8B949E, 11.0)
+        let behind_s = if behind > 0u32 { "${behind}↓" } else { "" }
+        let ahead_s = if ahead > 0u32 { "${ahead}↑" } else { "" }
+        let need = 4.0 + 14.0 + 2.0 + f.width(blabel, bi) + 2.0
+        if !behind_s.is_empty() { need += 2.0 + f.width(behind_s, abi) }
+        if !ahead_s.is_empty() { need += 2.0 + f.width(ahead_s, abi) }
+        let bw = std.f32.min(max_bw, need)
+        let bx = tx - 2.0 - bw
+        let br = ui.Rect.new(bx, r.y, bw, G_ROW_H)
+        let btip = "Branch: ${if branch.is_empty() { "none" } else { branch }} (click to switch or create)"
+        let bhot = f.spot(br, .Graph(.BranchToggle), btip)
+        if bhot || m.graph.branch_open { f.round(br, 5.0, rgb(0x5A5D5E, 0.31)) }
+        f.icon(bx + 2.0, r.y, 14.0, G_ROW_H, IC_BRANCH, 14.0, rgb(0xCCCCCC))
+        let rx = bx + bw - 2.0
+        if !ahead_s.is_empty() {
+            let aw = f.width(ahead_s, abi)
+            if rx - aw > bx + 20.0 {
+                let _ = f.text(rx - aw, r.y, aw, G_ROW_H, ahead_s, abi)
+                rx -= aw + 2.0
+            }
+        }
+        if !behind_s.is_empty() {
+            let dw = f.width(behind_s, abi)
+            if rx - dw > bx + 20.0 {
+                let _ = f.text(rx - dw, r.y, dw, G_ROW_H, behind_s, abi)
+                rx -= dw + 2.0
+            }
+        }
+        let _ = f.text(bx + 18.0, r.y, std.f32.max(0.0, rx - (bx + 18.0)), G_ROW_H, blabel, bi)
+    }
+
+    if !m.graph.open { return }
+    let y = r.y + G_ROW_H
+
+    // Filter bar
+    if m.graph.filter_open {
+        let fr = ui.Rect.new(r.x + 20.0, y + 4.0, std.f32.max(40.0, r.w - 28.0), 24.0)
+        f.field(fr, m.fields[FieldId.Filter.ix()], .Filter, m.field_on(.Filter), m.blink, field_look(.Filter))
+        y += 32.0
+    }
+
+    // Branch popup
+    if m.graph.branch_open && rix < m.repos.len() {
+        let branches = m.repos[rix].branches
+        let list_content_h = std.f32.max(G_ROW_H, branches.len().to_f32() * G_ROW_H)
+        let max_list_h = std.f32.min(160.0, std.f32.max(G_ROW_H, r.y + r.h - y - 48.0))
+        let list_h = std.f32.min(list_content_h, max_list_h)
+        let pop_h = 4.0 + 24.0 + 4.0 + list_h + 4.0
+        let pop_r = ui.Rect.new(r.x + 20.0, y + 2.0, std.f32.max(60.0, r.w - 28.0), pop_h)
+        f.boxed(pop_r, 6.0, rgb(0x1F1F1F), rgb(0x454545))
+        let nr = ui.Rect.new(pop_r.x + 4.0, pop_r.y + 4.0, pop_r.w - 8.0, 24.0)
+        f.field(nr, m.fields[FieldId.Branch.ix()], .Branch, m.field_on(.Branch), m.blink, field_look(.Branch))
+        let blr = ui.Rect.new(pop_r.x + 4.0, pop_r.y + 32.0, pop_r.w - 8.0, list_h)
+        let boff = f.scroll(blr, .Branches, m.scroll[ScrollId.Branches.ix()], list_content_h)
+        if branches.is_empty() {
+            let _ = f.text(blr.x + 6.0, blr.y, blr.w - 12.0, G_ROW_H, "No branches", ink(0x8B949E, 12.0))
+        } else {
+            let bfirst = std.f32.floor(boff / G_ROW_H).to_u64()
+            for bi in bfirst..branches.len() {
+                let by = blr.y + bi.to_f32() * G_ROW_H - boff
+                if by >= blr.y + blr.h { break }
+                let item_r = ui.Rect.new(blr.x, by, blr.w, G_ROW_H)
+                let bhot = f.spot(item_r, .Graph(.SwitchBranch(bi.to_u32())), branches[bi].name)
+                if bhot { f.round(item_r, 4.0, rgb(0x0078D4)) }
+                let ic = if bhot { 0xFFFFFFu32 } else { 0xCCCCCCu32 }
+                f.icon(item_r.x + 6.0, by, 14.0, G_ROW_H, if branches[bi].current { IC_CHECK } else { IC_BRANCH }, 14.0, rgb(ic))
+                let _ = f.text(item_r.x + 26.0, by, item_r.w - 32.0, G_ROW_H, branches[bi].name, ink(ic, 12.0))
+            }
+        }
+        f.unclip()
+        y += pop_h + 8.0
+    }
+
+    let list_r = ui.Rect.new(r.x, y, r.w, std.f32.max(0.0, r.y + r.h - y))
+    if list_r.h <= 0.0 || rix >= m.repos.len() { return }
+
+    if !is_repo {
+        let _ = f.text(list_r.x + 20.0, list_r.y + 8.0, list_r.w - 28.0, 18.0, "Not a git repository.", ink(0x8B949E, 12.0))
+        return
+    }
+
+    let .Some(commits) = m.repos[rix].commits else {
+        let _ = f.text(list_r.x + 20.0, list_r.y + 8.0, list_r.w - 28.0, 18.0, "Loading…", ink(0x8B949E, 12.0))
+        return
+    }
+
+    let filtering = !m.fields[FieldId.Filter.ix()].text().trim().is_empty()
+    let show_working = dirty_count > 0u64 && !filtering
+    let extra: u64 = if show_working { 1u64 } else { 0u64 }
+    let total_rows = extra + m.graph.rows.len()
+
+    if total_rows == 0u64 {
+        let msg = if filtering { "No matching commits." } else { "No commits yet." }
+        let _ = f.text(list_r.x + 20.0, list_r.y + 8.0, list_r.w - 28.0, 18.0, msg, ink(0x8B949E, 12.0))
+        return
+    }
+
+    let content_h = total_rows.to_f32() * G_ROW_H
+    let off = f.scroll(list_r, .Graph, m.scroll[ScrollId.Graph.ix()], content_h)
+    let first = std.f32.floor(off / G_ROW_H).to_u64()
+    let vis_count = std.f32.ceil(list_r.h / G_ROW_H).to_u64() + 2u64
+    let last = std.num.min(total_rows, first + vis_count)
+
+    let svg_x = list_r.x + 6.0
+    let svg_w = std.f32.max(28.0, LANE_PAD * 2.0 + m.graph.max_lane.to_f32() * LANE_STEP)
+    let text_x = svg_x + svg_w + 4.0
+    let branches = m.repos[rix].branches
+
+    // Pass 1: row backgrounds, spots, text, ref badges, and lane lines/curves.
+    for vr in first..last {
+        let ry = list_r.y + vr.to_f32() * G_ROW_H - off
+        if show_working && vr == 0u64 {
+            let hx = lane_x(svg_x, m.graph.head_lane)
+            draw_dashed_v(mut f, hx, ry + G_MID + 4.0, ry + G_ROW_H, rgb(0xE2C08D))
+            let pw = draw_count_pill(mut f, list_r.x + list_r.w - 8.0, ry, dirty_count)
+            let _ = f.text(text_x, ry, std.f32.max(0.0, list_r.x + list_r.w - 14.0 - pw - text_x), G_ROW_H, "Working Changes", Ink { color: rgb(0xE2C08D), size: 13.0, italic: true })
+            continue
+        }
+        let row_ix = vr - extra
+        let item = m.graph.rows[row_ix]
+        let c = commits[item.commit_ix.to_u64()]
+        match item.kind {
+            .Commit => {
+                let rr = ui.Rect.new(list_r.x, ry, list_r.w, G_ROW_H)
+                let selected = m.graph.selected == c.hash
+                let _ = f.spot(rr, .Graph(.Row(row_ix.to_u32())), commit_tooltip(c))
+                if selected { f.fill(rr.x, rr.y, rr.w, rr.h, rgb(0x37373D)) }
+                else if f.over(rr) { f.fill(rr.x, rr.y, rr.w, rr.h, rgb(0x2A2D2E)) }
+
+                // Lane lines & curves
+                for pl in c.pass_lanes {
+                    let px = lane_x(svg_x, pl)
+                    f.line(px, ry, px, ry + G_ROW_H, 1.5, rgb(lane_hex(pl)))
+                }
+                for il in c.incoming_lanes {
+                    draw_top_curve(mut f, svg_x, ry, il, c.lane)
+                }
+                if c.is_head && show_working && !has_u32(c.incoming_lanes, c.lane) {
+                    draw_dashed_v(mut f, lane_x(svg_x, c.lane), ry, ry + G_MID - 4.0, rgb(0xE2C08D))
+                }
+                if item.flag {
+                    if !c.parent_lanes.is_empty() {
+                        let lx = lane_x(svg_x, c.lane)
+                        f.line(lx, ry + G_MID, lx, ry + G_ROW_H, 1.5, rgb(lane_hex(c.lane)))
+                    }
+                } else {
+                    for pl in c.parent_lanes {
+                        draw_bottom_curve(mut f, svg_x, ry, c.lane, pl)
+                    }
+                }
+
+                // Right-aligned ref pills (up to 2, matching GitGraph.vue)
+                let rx = list_r.x + list_r.w - 8.0
+                let ref_n = std.num.min(2u64, c.refs.len())
+                let rj = ref_n
+                while rj > 0u64 {
+                    rj -= 1u64
+                    let rname = c.refs[rj]
+                    let kind = ref_kind(rname, branch, branches)
+                    let clean = clean_ref(rname)
+                    let pcol = match kind {
+                        1u8 => 0xE2C08Du32,
+                        2u8 => 0x8B949Eu32,
+                        _ => lane_hex(c.lane),
+                    }
+                    let pi = ink(0xFFFFFF, 11.0)
+                    let pw = std.f32.min(110.0, 3.0 + 13.0 + 2.0 + f.width(clean, pi) + 6.0)
+                    if rx - pw > text_x + 36.0 {
+                        rx -= pw
+                        let pr = ui.Rect.new(rx, ry + 2.0, pw, 18.0)
+                        f.boxed(pr, 9.0, rgb(pcol, 0.22), rgb(pcol))
+                        f.icon(rx + 3.0, ry + 2.0, 13.0, 18.0, ref_icon(kind), 13.0, rgb(0xFFFFFF))
+                        let _ = f.text(rx + 18.0, ry + 2.0, pw - 23.0, 18.0, clean, pi)
+                        rx -= 3.0
+                    }
+                }
+
+                // Subject + Author (+ date / short hash when wide enough, matching GitGraph.vue flex layout)
+                let avail = std.f32.max(0.0, rx - text_x)
+                let si = ink(0xCCCCCC, 13.0, if c.is_head { .Semi } else { .Ui })
+                let ai = Ink { color: rgb(0xCCCCCC, 0.7), size: 12.0 }
+                let subj_full = f.width(c.subject, si)
+                let subj_w = std.f32.min(subj_full, avail)
+                let used = f.text(text_x, ry, subj_w, G_ROW_H, c.subject, si)
+                let cx = text_x + used + 4.0
+                if cx + 18.0 < rx && !c.author.is_empty() {
+                    let aw = f.text(cx, ry, rx - cx, G_ROW_H, c.author, ai)
+                    cx += aw + 6.0
+                }
+                if list_r.w >= 360.0 && cx + 64.0 < rx && !c.relative_time.is_empty() {
+                    let ti = Ink { color: rgb(0xCCCCCC, 0.5), size: 11.0 }
+                    let tw2 = f.text(cx, ry, rx - cx, G_ROW_H, c.relative_time, ti)
+                    cx += tw2 + 6.0
+                }
+                if list_r.w >= 420.0 && cx + 52.0 < rx && !c.short_hash.is_empty() {
+                    let hi = Ink { color: rgb(0x8B949E, 0.8), size: 11.0, face: .Mono }
+                    let _ = f.text(cx, ry, rx - cx, G_ROW_H, c.short_hash, hi)
+                }
+            }
+            .File => {
+                if find_files_ix(m.graph.files_cache, c.hash) is .Some(ci) {
+                    let file = m.graph.files_cache[ci].files[item.sub_ix.to_u64()]
+                    let key = "${c.hash}:${file.path}"
+                    let selected = m.graph.selected == key
+                    let st_s = std.text.from_scalar(file.status.to_u32())
+                    let rr = ui.Rect.new(list_r.x, ry, list_r.w, G_ROW_H)
+                    let _ = f.spot(rr, .Graph(.Row(row_ix.to_u32())), "${file.path} • ${st_s}")
+                    let hover_row = f.over(rr)
+                    if selected { f.fill(rr.x, rr.y, rr.w, rr.h, rgb(0x37373D)) }
+                    else if hover_row { f.fill(rr.x, rr.y, rr.w, rr.h, rgb(0x2A2D2E)) }
+
+                    for pl in c.pass_lanes {
+                        let px = lane_x(svg_x, pl)
+                        f.line(px, ry, px, ry + G_ROW_H, 1.5, rgb(lane_hex(pl)))
+                    }
+                    if !item.flag {
+                        if !c.parent_lanes.is_empty() {
+                            let lx = lane_x(svg_x, c.lane)
+                            f.line(lx, ry, lx, ry + G_ROW_H, 1.5, rgb(lane_hex(c.lane)))
+                        }
+                    } else {
+                        for pl in c.parent_lanes {
+                            draw_through_curve(mut f, svg_x, ry, c.lane, pl)
+                        }
+                    }
+
+                    let fcol = graph_status_color(file.status)
+                    f.icon(text_x + 4.0, ry, 16.0, G_ROW_H, IC_FILE, 14.0, rgb(file_accent(file.path)))
+                    let right = list_r.x + list_r.w - 8.0
+                    let _ = f.text(right - 14.0, ry, 14.0, G_ROW_H, st_s, ink(fcol, 12.0).centered())
+                    right -= 18.0
+                    let show_acts = hover_row || selected
+                    if file.status != 68u8 {
+                        right -= 22.0
+                        let br = ui.Rect.new(right, ry, 22.0, G_ROW_H)
+                        let bhot = f.spot(br, .Graph(.OpenFile(row_ix.to_u32())), "Open File")
+                        if show_acts {
+                            if bhot { f.round(br, 5.0, rgb(0x5A5D5E, 0.31)) }
+                            f.icon(right, ry, 22.0, G_ROW_H, IC_GO_TO_FILE, 16.0, rgb(0xCCCCCC))
+                        }
+                    }
+                    let label_end = if show_acts && file.status != 68u8 { right - 4.0 } else { list_r.x + list_r.w - 26.0 }
+                    let fx = text_x + 24.0
+                    let avail = std.f32.max(0.0, label_end - fx)
+                    let name = base_name(file.path)
+                    let dir = dir_name(file.path)
+                    let nw = f.text(fx, ry, avail, G_ROW_H, name, ink(fcol, 13.0))
+                    if file.status == 68u8 && nw > 0.0 {
+                        f.fill(fx, ry + G_MID, std.f32.min(nw, avail), 1.0, rgb(fcol))
+                    }
+                    if !dir.is_empty() && avail > nw + 8.0 {
+                        let _ = f.text(fx + nw + 4.0, ry, avail - nw - 4.0, G_ROW_H, dir, Ink { color: rgb(0xCCCCCC, 0.7), size: 12.0 })
+                    }
+                }
+            }
+            .Note => {
+                for pl in c.pass_lanes {
+                    let px = lane_x(svg_x, pl)
+                    f.line(px, ry, px, ry + G_ROW_H, 1.5, rgb(lane_hex(pl)))
+                }
+                if !c.parent_lanes.is_empty() {
+                    let pl = c.parent_lanes[0u64]
+                    f.line(lane_x(svg_x, c.lane), ry, lane_x(svg_x, pl), ry + G_ROW_H, 1.5, rgb(lane_hex(pl)))
+                }
+                let txt = if item.sub_ix == 0u32 { "Loading…" } else { "No file changes" }
+                let _ = f.text(text_x + 4.0, ry, std.f32.max(0.0, list_r.x + list_r.w - 8.0 - text_x - 4.0), G_ROW_H, txt, Ink { color: rgb(0xCCCCCC, 0.7), size: 12.0 })
+            }
+        }
+    }
+
+    // Pass 2: lift once so commit dots render crisply on top of curves.
+    f.lift()
+    for vr in first..last {
+        let ry = list_r.y + vr.to_f32() * G_ROW_H - off
+        if show_working && vr == 0u64 {
+            let hx = lane_x(svg_x, m.graph.head_lane)
+            f.dot(hx, ry + G_MID, 8.5, rgb(0xE2C08D))
+            f.dot(hx, ry + G_MID, 5.5, rgb(RAIL))
+            continue
+        }
+        let row_ix = vr - extra
+        let item = m.graph.rows[row_ix]
+        if item.kind != .Commit { continue }
+        let c = commits[item.commit_ix.to_u64()]
+        let cx = lane_x(svg_x, c.lane)
+        let col = rgb(lane_hex(c.lane))
+        if c.is_head {
+            f.dot(cx, ry + G_MID, 10.2, col)
+            f.dot(cx, ry + G_MID, 6.6, rgb(0x000000))
+        } else if c.parents.len() > 1u64 {
+            f.dot(cx, ry + G_MID, 8.4, col)
+            f.dot(cx, ry + G_MID, 5.4, rgb(0x000000))
+        } else {
+            f.dot(cx, ry + G_MID, 7.6, col)
+        }
+    }
+
+    f.unclip()
+}
+
+pub fn App.graph_act(mut m: App, a: GraphAct) {
+    m.dirty = true
+    match a {
+        .Toggle => m.graph.open = !m.graph.open,
+        .BranchToggle => {
+            m.graph.branch_open = !m.graph.branch_open
+            if m.graph.branch_open {
+                m.scroll_to(.Branches, 0.0)
+                m.focus_on(.Field(.Branch))
+            }
+        }
+        .SwitchBranch(idx) => {
+            let rix = m.repo_ix(m.space_id()) ?? return
+            let i = idx.to_u64()
+            if i >= m.repos[rix].branches.len() { return }
+            let name = m.repos[rix].branches[i].name.clone()
+            m.graph.branch_open = false
+            m.git(.SwitchBranch { name: name.clone(), create: false }, "Switched to ${name}")
+        }
+        .GoHead => m.scroll_to_head(),
+        .FilterToggle => {
+            m.graph.filter_open = !m.graph.filter_open
+            if m.graph.filter_open {
+                m.focus_field(.Filter)
+            } else {
+                m.fields[FieldId.Filter.ix()] = Field.new("Filter by message, author, hash, ref")
+                m.scroll_to(.Graph, 0.0)
+                m.graph_rebuild()
+                m.focus_home()
+            }
+        }
+        .Fetch => if m.graph_is_repo() { m.git(.Sync { op: .Fetch }, "git fetch done") },
+        .Pull => if m.graph_is_repo() { m.git(.Sync { op: .Pull }, "git pull done") },
+        .Push => if m.graph_is_repo() { m.git(.Sync { op: .Push }, "git push done") },
+        .Refresh => m.refresh_here(),
+        .Row(idx) => m.click_graph_row(idx),
+        .OpenFile(idx) => {
+            if m.graph_file_at(idx) is .Some((_, file)) {
+                m.open_tab(file.path, .File, true, 0u32)
+            }
+        }
+    }
+}
+
+fn App.graph_is_repo(m: App) -> bool {
+    let rix = m.repo_ix(m.space_id()) ?? return false
+    match m.repos[rix].status { .Some(st) => st.is_repo, .None => false }
+}
+
+fn App.scroll_to_head(mut m: App) {
+    if m.graph.head_row < 0i32 { return }
+    let rix = m.repo_ix(m.space_id()) ?? return
+    let .Some(commits) = m.repos[rix].commits else { return }
+    let row = m.graph.head_row.to_u64()
+    if row >= m.graph.rows.len() { return }
+    let cix = m.graph.rows[row].commit_ix.to_u64()
+    if cix < commits.len() { m.graph.selected = commits[cix].hash.clone() }
+    let target = std.f32.max(0.0, row.to_f32() * G_ROW_H - 80.0)
+    m.scroll_to(.Graph, target)
+}
+
+fn App.click_graph_row(mut m: App, idx: u32) {
+    let i = idx.to_u64()
+    if i >= m.graph.rows.len() { return }
+    let item = m.graph.rows[i]
+    let rix = m.repo_ix(m.space_id()) ?? return
+    let .Some(commits) = m.repos[rix].commits else { return }
+    let cix = item.commit_ix.to_u64()
+    if cix >= commits.len() { return }
+    let hash = commits[cix].hash.clone()
+    let parent = if commits[cix].parents.is_empty() { "" } else { commits[cix].parents[0u64].clone() }
+
+    match item.kind {
+        .Commit => {
+            m.graph.selected = hash.clone()
+            m.toggle_commit(hash)
+        }
+        .File => {
+            if find_files_ix(m.graph.files_cache, hash) is .Some(ci) {
+                let fi = item.sub_ix.to_u64()
+                if fi < m.graph.files_cache[ci].files.len() {
+                    let path = m.graph.files_cache[ci].files[fi].path.clone()
+                    m.graph.selected = "${hash}:${path}"
+                    m.open_commit_file(hash, parent, path)
+                }
+            }
+        }
+        .Note => {}
+    }
+}
+
+fn App.toggle_commit(mut m: App, hash: str) {
+    let found = m.graph.expanded.len()
+    for i in 0u64..m.graph.expanded.len() {
+        if m.graph.expanded[i] == hash { found = i; break }
+    }
+    if found < m.graph.expanded.len() {
+        let _ = m.graph.expanded.try_remove(found)
+        m.graph_rebuild()
+        return
+    }
+    m.graph.expanded.push(hash.clone())
+    m.ensure_commit_files(hash)
+    m.graph_rebuild()
+}
+
+fn App.ensure_commit_files(mut m: App, hash: str) {
+    if find_files_ix(m.graph.files_cache, hash) is .Some(_) { return }
+    if has_str(m.graph.pending_files, hash) { return }
+    m.graph.pending_files.push(hash.clone())
+    m.job(.CommitFiles, .CommitFiles { hash: hash.clone() })
+}
+
+fn App.graph_file_at(m: App, idx: u32) -> Option<(core.CommitRow, core.CommitFile)> {
+    let i = idx.to_u64()
+    if i >= m.graph.rows.len() { return .None }
+    let item = m.graph.rows[i]
+    if item.kind != .File { return .None }
+    let rix = m.repo_ix(m.space_id()) ?? return .None
+    let .Some(commits) = m.repos[rix].commits else { return .None }
+    let cix = item.commit_ix.to_u64()
+    if cix >= commits.len() { return .None }
+    let c = commits[cix].clone()
+    let ci = find_files_ix(m.graph.files_cache, c.hash) ?? return .None
+    let fi = item.sub_ix.to_u64()
+    if fi >= m.graph.files_cache[ci].files.len() { return .None }
+    .Some((move c, m.graph.files_cache[ci].files[fi].clone()))
+}
+
+fn App.find_commit(m: App, hash: str) -> Option<core.CommitRow> {
+    let rix = m.repo_ix(m.space_id()) ?? return .None
+    let .Some(commits) = m.repos[rix].commits else { return .None }
+    for c in commits {
+        if c.hash == hash { return .Some(c.clone()) }
+    }
+    .None
+}
+
 /// Right click on a row.
-pub fn App.graph_menu(mut m: App, a: GraphAct, x: f32, y: f32) { m.dirty = true }
-pub fn App.run_menu(mut m: App, cmd: MenuCmd) { m.dirty = true }
-pub fn App.on_commit_files(mut m: App, hash: str, move files: Vec<core.CommitFile>) { m.dirty = true }
-pub fn App.create_branch(mut m: App) { m.dirty = true }
+pub fn App.graph_menu(mut m: App, a: GraphAct, x: f32, y: f32) {
+    let idx = match a {
+        .Row(i) => i,
+        .OpenFile(i) => i,
+        _ => return,
+    }
+    let i = idx.to_u64()
+    if i >= m.graph.rows.len() { return }
+    let item = m.graph.rows[i]
+    let rix = m.repo_ix(m.space_id()) ?? return
+    let .Some(commits) = m.repos[rix].commits else { return }
+    let cix = item.commit_ix.to_u64()
+    if cix >= commits.len() { return }
+    let c = commits[cix].clone()
+
+    match item.kind {
+        .Commit => {
+            m.graph.selected = c.hash.clone()
+            let items = Vec.new<MenuItem>()
+            items.push(MenuItem { label: "Open Changes", cmd: .CommitOpen { hash: c.hash.clone() }, off: false })
+            items.push(MenuItem { label: "", cmd: .None, off: false })
+            items.push(MenuItem { label: "Checkout (Detached)", cmd: .CommitCheckout { hash: c.hash.clone() }, off: false })
+            items.push(MenuItem { label: "Create Branch...", cmd: .CommitBranch { hash: c.hash.clone() }, off: false })
+            items.push(MenuItem { label: "Create Tag...", cmd: .CommitTag { hash: c.hash.clone() }, off: false })
+            items.push(MenuItem { label: "Cherry Pick", cmd: .CommitCherry { hash: c.hash.clone() }, off: c.is_head })
+            items.push(MenuItem { label: "", cmd: .None, off: false })
+            items.push(MenuItem { label: "Copy Commit ID", cmd: .CommitCopyId { hash: c.hash.clone() }, off: false })
+            items.push(MenuItem { label: "Copy Commit Message", cmd: .CommitCopyMessage { hash: c.hash.clone() }, off: false })
+            m.menu(x, y, move items)
+        }
+        .File => {
+            let .Some((_, file)) = m.graph_file_at(idx) else { return }
+            m.graph.selected = "${c.hash}:${file.path}"
+            let items = Vec.new<MenuItem>()
+            items.push(MenuItem { label: "Open Changes", cmd: .FileOpen { hash: c.hash.clone(), path: file.path.clone() }, off: false })
+            items.push(MenuItem { label: "Open File", cmd: .OpenFile { path: file.path.clone() }, off: file.status == 68u8 })
+            items.push(MenuItem { label: "", cmd: .None, off: false })
+            items.push(MenuItem { label: "Copy Path", cmd: .CopyPath { path: file.path.clone() }, off: false })
+            items.push(MenuItem { label: "Copy Relative Path", cmd: .CopyRelative { path: file.path.clone() }, off: false })
+            m.menu(x, y, move items)
+        }
+        .Note => {}
+    }
+}
+
+pub fn App.run_menu(mut m: App, cmd: MenuCmd) {
+    m.dirty = true
+    match cmd {
+        .None => {}
+        .CommitOpen { hash } => {
+            if !has_str(m.graph.expanded, hash) { m.graph.expanded.push(hash.clone()) }
+            if find_files_ix(m.graph.files_cache, hash) is .Some(ci) {
+                m.graph_rebuild()
+                if !m.graph.files_cache[ci].files.is_empty() {
+                    let path = m.graph.files_cache[ci].files[0u64].path.clone()
+                    let parent = match m.find_commit(hash) {
+                        .Some(c) => if c.parents.is_empty() { "" } else { c.parents[0u64].clone() },
+                        .None => "",
+                    }
+                    m.graph.selected = "${hash}:${path}"
+                    m.open_commit_file(hash, parent, path)
+                }
+            } else {
+                m.graph.open_first_hash = hash.clone()
+                m.ensure_commit_files(hash)
+                m.graph_rebuild()
+            }
+        }
+        .CommitCheckout { hash } => {
+            m.ask(
+                "Source Control",
+                "Checkout ${short(hash)} in detached HEAD state?\n\nCommits made here won't belong to any branch.",
+                "Checkout",
+                .Checkout { hash: hash.clone() },
+            )
+        }
+        .CommitBranch { hash } => {
+            m.prompt("Branch name", "Please provide a new branch name (from ${short(hash)})", .Branch { hash: hash.clone() })
+        }
+        .CommitTag { hash } => {
+            m.prompt("Tag name", "Please provide a tag name (at ${short(hash)})", .Tag { hash: hash.clone() })
+        }
+        .CommitCherry { hash } => {
+            let subject = match m.find_commit(hash) { .Some(c) => c.subject.clone(), .None => "" }
+            let cur = m.branch(m.space_id())
+            let target = if cur.is_empty() { "HEAD" } else { cur }
+            m.ask(
+                "Source Control",
+                "Cherry-pick ${short(hash)} \"${subject}\" onto ${target}?",
+                "Cherry Pick",
+                .CherryPick { hash: hash.clone() },
+            )
+        }
+        .CommitCopyId { hash } => {
+            m.out.push(.Clip(hash.clone()))
+            m.say("Copied ${short(hash)}")
+        }
+        .CommitCopyMessage { hash } => {
+            let subject = match m.find_commit(hash) { .Some(c) => c.subject.clone(), .None => "" }
+            m.job(.Message { subject }, .CommitAct { hash: hash.clone(), action: .Message, name: "" })
+        }
+        .FileOpen { hash, path } => {
+            let parent = match m.find_commit(hash) {
+                .Some(c) => if c.parents.is_empty() { "" } else { c.parents[0u64].clone() },
+                .None => "",
+            }
+            m.graph.selected = "${hash}:${path}"
+            m.open_commit_file(hash, parent, path)
+        }
+        .OpenFile { path } => m.open_tab(path, .File, true, 0u32),
+        .CopyPath { path } => {
+            let cwd = m.cwd()
+            let sep = if cwd.contains("\\") { "\\" } else { "/" }
+            let end = cwd.len()
+            while end > 0u64 && (cwd.byte(end - 1u64) == 47u8 || cwd.byte(end - 1u64) == 92u8) { end -= 1u64 }
+            let rel = if sep == "\\" { path.replace("/", "\\") } else { path.clone() }
+            m.out.push(.Clip("${cwd[0u64..end]}${sep}${rel}"))
+            m.say("Copied path")
+        }
+        .CopyRelative { path } => {
+            m.out.push(.Clip(path.clone()))
+            m.say("Copied ${path}")
+        }
+    }
+}
+
+pub fn App.on_commit_files(mut m: App, hash: str, move files: Vec<core.CommitFile>) {
+    // Drop from pending list.
+    let i = 0u64
+    while i < m.graph.pending_files.len() {
+        if m.graph.pending_files[i] == hash { let _ = m.graph.pending_files.try_remove(i) } else { i += 1u64 }
+    }
+    let first_path = if files.is_empty() { "" } else { files[0u64].path.clone() }
+    if find_files_ix(m.graph.files_cache, hash) is .Some(ci) {
+        m.graph.files_cache[ci].files = move files
+    } else {
+        m.graph.files_cache.push(CommitFilesEntry { hash: hash.clone(), files: move files })
+    }
+    m.graph_rebuild()
+    if m.graph.open_first_hash == hash {
+        m.graph.open_first_hash = ""
+        if !first_path.is_empty() {
+            let parent = match m.find_commit(hash) {
+                .Some(c) => if c.parents.is_empty() { "" } else { c.parents[0u64].clone() },
+                .None => "",
+            }
+            m.graph.selected = "${hash}:${first_path}"
+            m.open_commit_file(hash, parent, first_path)
+        }
+    }
+}
+
+pub fn App.create_branch(mut m: App) {
+    let name = m.fields[FieldId.Branch.ix()].text().trim().clone()
+    if name.is_empty() { return }
+    m.fields[FieldId.Branch.ix()] = Field.new("Create new branch...")
+    m.graph.branch_open = false
+    m.focus_home()
+    m.git(.SwitchBranch { name: name.clone(), create: true }, "Switched to ${name}")
+}
+
 /// Escape in the filter or new-branch box.
-pub fn App.close_graph_field(mut m: App, id: FieldId) { m.dirty = true }
+pub fn App.close_graph_field(mut m: App, id: FieldId) {
+    match id {
+        .Filter => {
+            m.graph.filter_open = false
+            m.fields[FieldId.Filter.ix()] = Field.new("Filter by message, author, hash, ref")
+            m.scroll_to(.Graph, 0.0)
+            m.graph_rebuild()
+        }
+        .Branch => {
+            m.graph.branch_open = false
+        }
+        _ => {}
+    }
+    m.dirty = true
+}
+
 /// The space points at another folder: forget what was open.
-pub fn App.graph_reset(mut m: App) { m.graph = Graph.new() }
+pub fn App.graph_reset(mut m: App) {
+    m.graph = Graph.new()
+    m.fields[FieldId.Filter.ix()] = Field.new("Filter by message, author, hash, ref")
+    m.fields[FieldId.Branch.ix()] = Field.new("Create new branch...")
+    m.graph_rebuild()
+}
