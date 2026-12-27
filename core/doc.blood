@@ -181,15 +181,33 @@ priv fn local_node_bin(root: str, name: str) -> Option<str> needs { std.sys.Fs }
     if is_file { .Some(p) } else { .None }
 }
 
+/// What follows `cmd.exe` to start a `.cmd` file: `/d /s /c ""tool.cmd" "arg""`. `.None` when a part has
+/// a character that `cmd` could read as a command, so a strange file name can only skip the formatter.
+priv fn batch_line(exe: str, args: Vec<str>) -> Option<str> {
+    let line = "/d /s /c \"\"${exe}\""
+    for a in args { line.push(" \"${a}\"") }
+    line.push("\"")
+    for part in args {
+        for bad in ["\"", "%", "!", "^", "&", "|", "<", ">", "\n", "\r"] { if part.contains(bad) { return .None } }
+    }
+    for bad in ["\"", "%", "!", "\n", "\r"] { if exe.contains(bad) { return .None } }
+    .Some(line)
+}
+
 priv fn run_formatter_stdin(
     root: str,
     exe: str,
     move args: Vec<str>,
     input: str,
 ) -> Option<str> needs { std.sys.Process } {
+    // npm makes `.cmd` files on Windows, and those only start through `cmd`.
+    let batch = exe.ends_with(".cmd")
+    let raw: Option<str> = if batch { batch_line(exe, args) } else { .None }
+    if batch && raw is .None { return .None }
     let cmd = std.sys.Command {
-        program: exe.clone(),
+        program: if batch { "cmd.exe" } else { exe.clone() },
         args,
+        raw_win_args: move raw,
         cwd: root.clone(),
         env: .None,
         stdout: std.sys.Stream.Capture,

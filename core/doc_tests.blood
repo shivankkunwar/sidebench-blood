@@ -141,3 +141,10 @@ test "path escaping root is rejected across open save and create" {
         assert esc4
     }
 }
+
+test "a formatter name or path never becomes a command" {
+    assert batch_line("C:\\a b\\x.cmd", ["--stdin-filepath", "src/a b.ts"]) == .Some("/d /s /c \"\"C:\\a b\\x.cmd\" \"--stdin-filepath\" \"src/a b.ts\"\"")
+    assert batch_line("C:\\x.cmd", ["a&calc.ts"]) is .None
+    assert batch_line("C:\\x.cmd", ["%PATH%.ts"]) is .None
+    assert batch_line("C:\\x.cmd", ["a\"b.ts"]) is .None
+}

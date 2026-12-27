@@ -1501,6 +1501,9 @@ priv fn en_encode_win32(mut out: std.bytes.Bytes, ev: KeyEvent) {
                     let rec_vk: u32 = if first { vk } else { 0u32 }
                     let rec_sc: u32 = if first { sc } else { 0u32 }
                     en_push_win32_scalar(mut out, rec_vk, rec_sc, scalar, kd, cs)
+                    // Sidebench: let go of the key at once. Windows merges two equal presses without a
+                    // release into one repeated key, and .NET (PowerShell) then reads one too many.
+                    en_push_win32_scalar(mut out, rec_vk, rec_sc, scalar, 0u64, cs)
                     first = false
                     i = ni
                 }

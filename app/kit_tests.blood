@@ -63,3 +63,11 @@ test "splitting and closing panes" {
     d.keys("alt+w")
     assert d.app.terms.len() == 2u64
 }
+
+test "windows key mode lets go of every typed character" {
+    let modes = vt.Modes.default()
+    modes.win32_input = true
+    let out = std.bytes.Bytes.new()
+    vt.encode_key_into(vt.KeyEvent { key: .Char(46u32), text: "." }, vt.KeyEncodeConfig { modes }, mut out)
+    assert std.text.from_utf8_lossy(out) == "\x1b[190;52;46;1;0;1_\x1b[190;52;46;0;0;1_"
+}
