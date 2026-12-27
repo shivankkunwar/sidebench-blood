@@ -32,6 +32,8 @@ struct Run {
     launch: Launch
     drawn_at: u64
     drawn: bool
+    /// Frames drawn so far.
+    frames: u64
     shown: bool
     ime: ui.Rect
     metrics: str
@@ -107,7 +109,7 @@ pub fn run(move opt: Options) -> u8
     app.now = began
     app.limits = ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))
     let r = Run {
-        sh: move sh, scene: move scene, desk: Desk.new(move app, move gauge), opt: move opt, launch: default_shell(), drawn_at: 0u64, drawn: false, shown: false,
+        sh: move sh, scene: move scene, desk: Desk.new(move app, move gauge), opt: move opt, launch: default_shell(), drawn_at: 0u64, drawn: false, frames: 0u64, shown: false,
         ime: ui.Rect.zero(), metrics: "", metrics_path: std.sys.Env.var("SIDEBENCH_METRICS_FILE") ?? "",
     }
     let poll = try {
@@ -217,6 +219,7 @@ fn Run.main_loop(mut r: Run, shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShare
                     if !r.sh.screenshot(path) { complain("cannot write ${path}"); return 4u8 }
                 }
                 .Bench { times, code, mods } => r.bench(times, code, mods),
+                .Frames => print_out("frames ${r.frames}\n"),
                 .Say(s) => { print_out("${s}\n") }
                 .Stop(why) => { if why.is_empty() { r.desk.app.quit = true } else { complain(why); return 1u8 } }
             }
@@ -325,8 +328,11 @@ fn Run.keep_settings(mut r: Run) needs { std.sys.Fs } {
     }
 }
 
+/// A finished frame still waits for the screen. Without a window only the offscreen side counts.
+fn Run.unsent(r: Run) -> bool { if r.opt.headless { r.sh.has_pending_offscreen() } else { r.sh.has_pending_submit() } }
+
 fn Run.wait_ms(r: Run, now: u64) -> u64 {
-    if r.desk.app.dirty || r.sh.has_pending_submit() || !r.desk.app.out.is_empty() { return 0u64 }
+    if r.desk.app.dirty || r.unsent() || !r.desk.app.out.is_empty() { return 0u64 }
     let due = r.desk.app.deadline()
     for t in r.desk.app.terms { if t.seen && (t.st.dirty || t.st.has_pending_snapshot() || t.st.has_pending_media_sync()) { due = std.num.min(due, r.drawn_at + FRAME_NS) } }
     let ms = if due <= now { 0u64 } else { std.num.min(IDLE_MS, (due - now + 999_999u64) / NS_MS) }
@@ -342,7 +348,7 @@ fn Run.present(mut r: Run, now: u64, began: u64) needs { ui.WindowHost, std.sys.
         if r.desk.app.terms[i].st.has_pending_media_sync() { r.desk.app.terms[i].st.sync_gpu_media(mut r.sh) }
         if r.desk.app.terms[i].st.dirty { shells = true }
     }
-    let waiting = r.sh.has_pending_submit()
+    let waiting = r.unsent()
     if !r.desk.app.dirty && !shells && !waiting && !r.scene.wants_frame() { return }
     if !r.desk.app.dirty && !waiting && r.drawn && now < r.drawn_at + FRAME_NS { return }
     r.draw_now()
@@ -364,7 +370,8 @@ fn Run.draw_now(mut r: Run) needs { ui.WindowHost } {
     let kind = r.scene.step_host_with(r.desk, mut r.sh, show)
     if r.opt.headless { let _ = r.sh.present_offscreen(mut r.scene, kind, false) } else { let _ = r.sh.present(mut r.scene, kind, r.scene.wants_frame()) }
     r.drawn = true
-    if !r.sh.has_pending_submit() { for i in 0u64..r.desk.app.terms.len() { if r.desk.app.terms[i].seen { r.desk.app.terms[i].st.mark_presented() } } }
+    r.frames += 1u64
+    if !r.unsent() { for i in 0u64..r.desk.app.terms.len() { if r.desk.app.terms[i].seen { r.desk.app.terms[i].st.mark_presented() } } }
     let _ = r.sh.set_cursor(r.desk.cursor())
     r.tell_ime()
 }

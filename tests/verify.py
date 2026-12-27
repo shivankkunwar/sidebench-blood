@@ -200,6 +200,15 @@ def fast_room_changes(w):
 
 
 @scenario
+def rests(w):
+    """Nothing moves, nothing is drawn: only the blinking caret may cost a frame."""
+    out = w.run("until repo-alpha\nwait 2500\nframes\nwait 4000\nframes\nopen README.md\nuntil Sidebench test\nclick Sidebench test\nwait 1500\nframes\nwait 4000\nframes")
+    n = [int(x) for x in re.findall(r"frames (\d+)", out)]
+    need(n[1] - n[0] <= 10 and n[3] - n[2] <= 10, f"frames {n}")
+    w.note = f"{n[1] - n[0]} and {n[3] - n[2]} frames in 4 s"
+
+
+@scenario
 def follows_cd(w):
     """`cd` into a repository moves the space to it; Alt+N opens a space where the shell stands."""
     w.run(

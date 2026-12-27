@@ -14,6 +14,7 @@
 ///     until TEXT / gone TEXT      wait until the screen shows it, or no longer does (15 s)
 ///     shot FILE.png / dump        picture / all text with positions
 ///     bench N alt+e             press it N times, draw each time, print how long a press took
+///     frames                    print how many frames were drawn so far
 ///     quit
 namespace sidebench
 
@@ -21,7 +22,7 @@ const PATIENCE_NS: u64 = 15_000_000_000
 
 pub struct Driver { lines: Vec<str>, at: u64, wake: u64, give_up: u64, settle: u8 }
 
-pub enum Step { Go, Shot(str), Say(str), Stop(str), Bench { times: u32, code: i32, mods: u32 } }
+pub enum Step { Go, Shot(str), Say(str), Stop(str), Frames, Bench { times: u32, code: i32, mods: u32 } }
 
 pub fn Driver.new(script: str) -> Driver {
     let d = Driver { lines: Vec.new<str>(), at: 0u64, wake: 0u64, give_up: 0u64, settle: 0u8 }
@@ -52,6 +53,7 @@ pub fn Driver.step(mut s: Driver, mut d: Desk, now: u64) -> Step {
         "wait" => s.wake = now + (if n.is_empty() { 0u64 } else { n[0u64].to_u64() }) * 1_000_000u64,
         "shot" => { s.settle = 0u8; return .Shot(rest) }
         "dump" => { s.settle = 0u8; return .Say(d.dump()) }
+        "frames" => { s.settle = 0u8; return .Frames }
         "quit" => return .Stop(""),
         "type" => {
             let first = true
