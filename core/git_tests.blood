@@ -9,6 +9,12 @@ priv fn init_test_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { F
     let _ = commit(dir, "initial commit", false)?
 }
 
+/// Git spells out short Windows names (`RUNNER~1`), so compare the last part there.
+priv fn same_place(a: str, b: str) -> bool {
+    if std.os.target() is .Windows { return a.ends_with(b[(b.rfind("\\") ?? 0u64)..b.len()]) }
+    a == b
+}
+
 test "status set_index commit and graph work" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sb-git-")?
@@ -82,7 +88,7 @@ test "set_index preserves crlf and bom and handles monorepo subfolders" {
         let st = status(pkg)?
         assert st.files.len() == 1u64
         assert st.files[0u64].path == "win.txt"
-        assert toplevel_or_self(pkg) == std.sys.Fs.resolve(root)?
+        assert same_place(toplevel_or_self(pkg), std.sys.Fs.resolve(root)?)
 
         set_index(pkg, "win.txt", "one\nTWO\nthree\n")?
         let raw_idx = run_git(pkg, ["cat-file", "blob", ":./win.txt"], true)?

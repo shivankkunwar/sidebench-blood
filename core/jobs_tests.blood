@@ -8,7 +8,8 @@ test "run_job handles status diff pair doc save git ops and errors" {
         init_test_repo(cwd)?
 
         // Toplevel, Status, ListFiles, Search, Branches, Log, CommitFiles, Blob
-        assert run_job(cwd, .Toplevel { cwd: cwd.clone() }) == .Toplevel(std.sys.Fs.resolve(cwd)?)
+        let here = std.sys.Fs.resolve(cwd)?
+        assert match run_job(cwd, .Toplevel { cwd: cwd.clone() }) { .Toplevel(top) => same_place(top, here), _ => false }
         assert match run_job(cwd, .Status) {
             .Status(st) => st.is_repo && st.branch == "main" && st.files.is_empty(),
             _ => false,

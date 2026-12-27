@@ -42,7 +42,7 @@ def main():
             continue
         for _ in range(o.runs):
             d = pathlib.Path(tempfile.mkdtemp(prefix="sb-measure-"))
-            (d / "steps.txt").write_text("wait 9000\nframes\nquit\n")
+            (d / "steps.txt").write_text("move 700 400\nwait 20000\nframes\nquit\n")
             log = d / "metrics.jsonl"
             cmd = ([] if headless else wrap) + [str(exe), "--config", str(d / "cfg"), "--script", str(d / "steps.txt")] + (["--headless"] if headless else []) + [str(d)]
             t0 = time.time()
@@ -59,7 +59,7 @@ def main():
                 row |= {"memory_mb": round(b[0], 1), "private_mb": round(b[1], 1), "idle_cpu_percent": round((b[2] - a[2]) / 4 * 100, 1)}
             except (ValueError, FileNotFoundError, IndexError, ProcessLookupError) as e:
                 row["error"] = repr(e)
-            out, err = p.communicate(timeout=60)
+            out, err = p.communicate(timeout=90)
             events = {r["event"]: r for r in map(json.loads, log.read_text().splitlines())} if log.exists() else {}
             row["first_frame_ms"] = float(events["boot_ready"]["ms"]) if "boot_ready" in events else None
             if "pty_first_byte" in events and "boot_ready" in events:

@@ -83,7 +83,7 @@ test "discover_repos finds repos without descending into them or skipped dirs" {
         defer std.r#test.TempDir.close(move tmp)?
         let home = tmp.path().clone()
 
-        let code_dir = std.path.join(home, "code")
+        let code_dir = std.path.join_in(std.path.host_flavor(), home, "code")
         std.sys.Fs.make_dir_all(std.path.join(code_dir, "alpha/.git"))?
         std.sys.Fs.make_dir_all(std.path.join(code_dir, "alpha/nested/.git"))?
         std.sys.Fs.make_dir_all(std.path.join(code_dir, "group/beta/.git"))?

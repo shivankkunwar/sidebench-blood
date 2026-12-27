@@ -193,10 +193,11 @@ def fast_room_changes(w):
     w.log.unlink()
     out = w.run("until repo-alpha\nwait 1500\nbench 50 main+e\nwait 400")
     need(len(w.metrics("pty_resize")) <= max(before, 1), f"resizes: {len(w.metrics('pty_resize'))}, normal start: {before}")
-    m = re.search(r"p50 ([\d.]+) ms, p95 ([\d.]+) ms", out)
+    m = re.search(r"without drawing p50 ([\d.]+) ms, p95 ([\d.]+) ms", out)
     need(m, "no numbers")
     w.note = m.group(0)
-    need(float(m.group(2)) < 200, f"slow: {m.group(0)}")
+    # Without a graphics card the drawing itself says little, so only our own work has a limit.
+    need(float(m.group(2)) < 8, f"slow: {out.strip()}")
 
 
 @scenario
@@ -214,9 +215,9 @@ def follows_cd(w):
     w.run(
         f"""until {w.dir.name}
         wait 1200
-        type cd {w.b.as_posix()}/src\\n
+        type cd repo-b*/src\\n
         until repo-beta
-        wait 500
+        wait 700
         shot moved
         key main+n
         wait 900
@@ -539,7 +540,7 @@ def side_panel_and_drawer(w):
 @scenario
 def drafts_and_spaces(w):
     """Unsaved text survives a visit to another space; closing a space takes its shells along."""
-    w.run(f"until repo-alpha\nwait 300\ntype cd {w.b.as_posix()}\\n\nwait 200\nkey main+n\nwait 900\nquit")
+    w.run(f"until repo-alpha\nwait 300\ntype cd ../repo-b*\\n\nuntil repo-beta\nwait 700\nkey main+n\nwait 900\nquit")
     names = [s["cwd"] for s in w.layout()["spaces"]]
     need(len(names) == 2, f"{names}")
     w.run(
@@ -564,6 +565,7 @@ def drafts_and_spaces(w):
 @scenario
 def conflict_with_disk(w):
     """The file changed on disk while there were edits: a bar asks; both answers work."""
+    write(w.dir, "theirs.md", "# repo-alpha\ntheirs\n")
     steps = """until repo-alpha
         wait 800
         open README.md
@@ -574,8 +576,8 @@ def conflict_with_disk(w):
         key space
         key main+1
         wait 200
-        type echo theirs >> README.md\\n
-        wait 700
+        type cp ../theirs.md README.md; echo do'ne'\\n
+        until done
         key main+2
         key ctrl+s
         until File changed on disk
@@ -677,10 +679,9 @@ def folds_and_words(w):
 @scenario
 def formatter(w):
     """Saving runs the project's own formatter."""
-    if WINDOWS:
-        tool = "@echo off\r\n"
-        return
-    write(w.a, "node_modules/.bin/prettier", "#!/bin/sh\nf=$(for a in \"$@\"; do last=$a; done; echo \"$last\")\nif [ -f \"$f\" ]; then sed -i.bak 's/  */ /g' \"$f\"; rm -f \"$f.bak\"; cat \"$f\"; else sed 's/  */ /g'; fi\n")
+    write(w.a, "node_modules/.bin/tidy.py", "import re, sys\nsys.stdout.write(re.sub(' +', ' ', sys.stdin.read()))\n")
+    write(w.a, "node_modules/.bin/prettier", f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/tidy.py"\n')
+    write(w.a, "node_modules/.bin/prettier.cmd", f'@"{sys.executable}" "%~dp0tidy.py"\r\n')
     os.chmod(w.a / "node_modules/.bin/prettier", 0o755)
     write(w.a, "package.json", '{"devDependencies":{"prettier":"3"}}\n')
     write(w.a, "messy.ts", "let   a =    1;\n")
