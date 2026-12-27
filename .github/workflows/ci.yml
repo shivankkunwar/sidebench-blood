@@ -1,0 +1,118 @@
+name: CI
+
+# Linux and Windows on every push. macOS on request and for releases (its minutes cost ten times as much).
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Also build and test on macOS
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          curl.exe -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1
+          pwsh -File install.ps1 -Version $env:BLOOD_VERSION
+          Add-Content $env:GITHUB_PATH "$env:LOCALAPPDATA\Programs\Blood\bin"
+      - run: blood --version && clang --version
+      - run: blood check
+      - run: blood test core code app
+      - run: mkdir -p build && blood build sidebench.main -o build/sidebench.exe && ls -l build
+      - name: Play the real program
+        run: python tests/verify.py --shots shots
+      - name: Numbers
+        if: always()
+        run: python tests/measure.py --bin build/sidebench.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows
+          path: |
+            build/*.exe
+            shots/
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev libdbus-1-dev mesa-vulkan-drivers fonts-dejavu xvfb
+          gh release download v29.0.1.1 -R gfx-rs/wgpu-native -p 'wgpu-linux-x86_64-release.zip'
+          unzip -q wgpu-linux-x86_64-release.zip -d wgpu
+          sudo cp -r wgpu/include/* /usr/local/include/
+          sudo cp wgpu/lib/libwgpu_native.so /usr/local/lib/ && sudo ldconfig
+          mkdir -p ~/blood && gh release download v$BLOOD_VERSION -R anomalyco/blood -p blood-$BLOOD_VERSION-linux-x86_64.tar.gz -O - | tar xz -C ~/blood
+          dirname "$(find ~/blood -type f -name blood | head -1)" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/bin/clang-19" >> "$GITHUB_ENV"
+      - run: blood --version
+      - run: blood check
+      - run: blood test core code app
+      - run: mkdir -p build && blood build sidebench.main -o build/sidebench && ls -l build
+      - name: Play the real program
+        run: python3 tests/verify.py --shots shots
+      - name: Numbers
+        if: always()
+        run: python3 tests/measure.py --bin build/sidebench
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux
+          path: |
+            build/sidebench
+            shots/
+
+  macos:
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.macos)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: |
+          mkdir -p ~/blood && gh release download v$BLOOD_VERSION -R anomalyco/blood -p blood-$BLOOD_VERSION-macos-arm64.tar.gz -O - | tar xz -C ~/blood
+          dirname "$(find ~/blood -type f -name blood | head -1)" >> "$GITHUB_PATH"
+      - run: blood --version
+      - run: blood check
+      - run: blood test core code app
+      - run: mkdir -p build && blood build sidebench.main -o build/sidebench && ls -l build
+      - name: Play the real program
+        run: python3 tests/verify.py --shots shots
+      - name: Numbers
+        if: always()
+        run: python3 tests/measure.py --bin build/sidebench
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos
+          path: |
+            build/sidebench
+            shots/

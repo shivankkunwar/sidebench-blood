@@ -175,6 +175,7 @@ fn save(path: str, lay: core.Layout) needs { std.sys.Fs } { try { core.save_layo
 
 /// A job thread: git, files and searches, one after another.
 fn work(host: u64, asks: std.sync.Channel<Ask>, replies: std.sync.Channel<Reply>) needs { std.sys.Fs, std.sys.Process, std.sys.Net, HostPost } {
+    let _ = HostPost.hidden_console()
     loop {
         let ask = try { asks.recv()? } catch { std.sync.ChannelClosed {} => return }
         let Ask { space, tag, cwd, job } = move ask
@@ -362,12 +363,17 @@ fn Run.present(mut r: Run, now: u64, began: u64) needs { ui.WindowHost, std.sys.
     }
 }
 
+/// Lay the frame out and turn it into draw commands: all work before the graphics card.
+fn Run.build(mut r: Run) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    r.desk.draw()
+    r.scene.invalidate()
+    r.scene.step_host_with(r.desk, mut r.sh, show)
+}
+
 fn Run.draw_now(mut r: Run) needs { ui.WindowHost } {
     r.desk.app.dirty = false
     for i in 0u64..r.desk.app.terms.len() { if r.desk.app.terms[i].seen { r.desk.app.terms[i].st.flush_snapshot(); r.desk.app.terms[i].st.dirty = false } }
-    r.desk.draw()
-    r.scene.invalidate()
-    let kind = r.scene.step_host_with(r.desk, mut r.sh, show)
+    let kind = r.build()
     if r.opt.headless { let _ = r.sh.present_offscreen(mut r.scene, kind, false) } else { let _ = r.sh.present(mut r.scene, kind, r.scene.wants_frame()) }
     r.drawn = true
     r.frames += 1u64
@@ -385,10 +391,20 @@ fn Run.bench(mut r: Run, times: u32, code: i32, mods: u32) needs { ui.WindowHost
         r.draw_now()
         all.push(std.sys.Clock.now() - from)
     }
-    if all.is_empty() { return }
+    let own = Vec.new<u64>()
+    for _ in 0u32..times {
+        let from = std.sys.Clock.now()
+        r.desk.press(code, mods)
+        let _ = r.build()
+        own.push(std.sys.Clock.now() - from)
+    }
+    print_out("bench whole ${spread(move all)}, without drawing ${spread(move own)}\n")
+}
+
+fn spread(move all: Vec<u64>) -> str {
+    if all.is_empty() { return "nothing" }
     all.sort()
-    let at = [all[all.len() / 2u64], all[all.len() * 95u64 / 100u64], all[all.len() - 1u64]]
-    print_out("bench p50 ${ms(at[0u64])} ms, p95 ${ms(at[1u64])} ms, max ${ms(at[2u64])} ms\n")
+    "p50 ${ms(all[all.len() / 2u64])} ms, p95 ${ms(all[all.len() * 95u64 / 100u64])} ms"
 }
 
 /// Tell the input method where the caret is, so its window opens in the right place.

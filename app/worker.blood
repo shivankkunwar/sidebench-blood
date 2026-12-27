@@ -7,6 +7,8 @@ namespace sidebench
 // thread-safe, ABA-guarded `blood_ui_post_event` wake entry directly for the background PTY worker.
 priv shareable extern service HostPost {
     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+    /// Once, on Windows: a console without a window, so `git` does not open one each time.
+    fn hidden_console() -> u64 = "sidebench_hidden_console"
 }
 
 // Distinct from `ui.app.FD_WAKE_EVENT_KIND` (`0x4001u32`).

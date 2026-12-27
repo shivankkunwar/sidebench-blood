@@ -18,6 +18,12 @@ fn Desk.click_on(mut d: Desk, name: str) {
     let .Some(p) = d.seek(name) else { assert name == "not on screen: ${d.dump()}"; return }
     d.tap(p.0, p.1, 0u32, 1u32)
 }
+/// Rows show their icons only under the mouse.
+fn Desk.hover(mut d: Desk, name: str) {
+    let .Some(p) = d.seek(name) else { assert name == "not on screen: ${d.dump()}"; return }
+    d.point(p.0, p.1)
+    d.draw()
+}
 fn Desk.keys(mut d: Desk, s: str) {
     let (code, mods) = chord(s, false)
     assert code != 0i32
