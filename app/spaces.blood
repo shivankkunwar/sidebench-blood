@@ -371,7 +371,8 @@ pub fn App.tick(mut m: App, now: u64) {
     if !m.ed_view.words.is_empty() && m.now < m.ed_view.words_at && now >= m.ed_view.words_at { m.dirty = true }
     m.now = now
     if m.toast_until != 0u64 && now >= m.toast_until { m.toast = ""; m.toast_until = 0u64; m.dirty = true }
-    if m.blinks() && now >= m.blink_at { m.blink = !m.blink; m.blink_at = now + BLINK_NS; m.dirty = true }
+    if m.blinks() { if now >= m.blink_at { m.blink = !m.blink; m.blink_at = now + BLINK_NS; m.dirty = true } }
+    else if !m.blink { m.blink = true; m.dirty = true }
     for i in 0u64..m.terms.len() {
         let before = m.terms[i].watch.state
         let settled = m.terms[i].watch.tick(now)
@@ -408,7 +409,7 @@ fn App.tell_size(mut m: App, i: u64) {
     m.out.push(.Metric("pty_resize\",\"sessionId\":${m.terms[i].id},\"cols\":${size.cols},\"rows\":${size.rows}"))
 }
 
-fn App.blinks(m: App) -> bool { m.active_window && (m.focus is .Field(_) || m.focus == .Editor) }
+fn App.blinks(m: App) -> bool { m.active_window && m.now < m.touched + BLINK_STOP_NS && (m.focus is .Field(_) || m.focus == .Editor) }
 
 /// When the next timer is due.
 pub fn App.deadline(m: App) -> u64 {

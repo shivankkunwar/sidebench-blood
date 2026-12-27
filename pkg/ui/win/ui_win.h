@@ -34,7 +34,10 @@ static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
 #define UI_RUN_OVERLAY       0x80u
 // QuadInst.flags, ImageInst.flags, TriInst.meta[1], and StrokeInst.meta[2] overlay bit.
 #define UI_FLAG_OVERLAY      4u
-#define UI_ATLAS_DIM         2048u
+// Sidebench: the glyph sheet starts small and doubles when full. Every sheet exists three times
+// (ours, on the way, on the card), so the full size costs about 60 MB.
+#define UI_ATLAS_START_DIM   1024u
+#define UI_ATLAS_MAX_DIM     2048u
 #ifndef UI_NO_CLIP
 #define UI_NO_CLIP           0xFFFFFFFFu
 #endif
@@ -140,11 +143,15 @@ uint32_t       ui_text_shape_band(
 );
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
+// Width and height of the sheet now.
+uint32_t       ui_text_atlas_dim(const UiText *t);
+// True when shaping ran out of room and the sheet is now bigger and empty: shape the frame again.
+bool           ui_text_grow_atlas(UiText *t);
 // Forces the entire atlas dirty (e.g., after D3D12 device-removed recovery rebuilds the GPU atlas).
 void           ui_text_mark_all_dirty(UiText *t);
 // Restores a dirty row span [y0, y1) when an atlas upload command list aborts before submission.
 void           ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1);
-// Enables or disables the lazily allocated 2048x2048 RGBA8 ClearType 3x1 companion atlas.
+// Enables or disables the lazily allocated RGBA8 ClearType 3x1 companion atlas.
 // Toggling invalidates cached glyphs so no entry is left with an empty companion slot.
 void           ui_text_set_cleartype(UiText *t, bool enabled);
 // Returns the RGBA8 companion atlas, or NULL (0 bytes allocated) until ClearType is enabled and

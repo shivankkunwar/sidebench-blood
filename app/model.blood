@@ -168,6 +168,8 @@ pub struct App {
     /// The caret is in the visible half of its blink.
     blink: bool
     blink_at: u64
+    /// The last key, click or focus. The caret stops blinking a while after it, and then nothing is drawn at all.
+    touched: u64
     first_paint_ms: f32
     out: Vec<Out>
     fields: Vec<Field>
@@ -201,7 +203,7 @@ pub fn App.new(move lay: core.Layout, move prefs: core.Prefs, font: TermFont) ->
         lay: move lay, lay_dirty: false, prefs: move prefs, mac: on_mac(), home: "", w: 1280.0, h: 800.0, now: 0u64, font,
         limits: ui.terminal.KittyTransferLimits.none(), focus: .None, active_window: true, terms: Vec.new<Term>(), next_run: 1u64,
         repos: Vec.new<Repo>(), rail_open: false, drawer: false, pin_for: 0u32, toast: "", toast_until: 0u64, drag: .None,
-        port_at: 0u64, port_busy: false, dirty: true, quit: false, blink: true, blink_at: 0u64, first_paint_ms: 0.0,
+        port_at: 0u64, port_busy: false, dirty: true, quit: false, blink: true, blink_at: 0u64, touched: 0u64, first_paint_ms: 0.0,
         out: Vec.new<Out>(), fields: move fields, scroll: move scroll, bars: Vec.new<Bar>(), slots: Vec.new<Slot>(),
         view: .Explorer, side: true, git_busy: false, benches: Vec.new<Bench>(), next_tab: 1u32, ed_view: EdView.new(),
         tree: Tree.new(), search: Search.new(), scm: Scm.new(), graph: Graph.new(), quick: Quick.new(), top: .None,
@@ -279,6 +281,7 @@ pub fn App.focus_on(mut m: App, to: Focus) {
     if to is .Term(b) { if m.active_window { m.term_input(b, .Focus(true)) } }
 }
 pub const BLINK_NS: u64 = 530_000_000
+pub const BLINK_STOP_NS: u64 = 10_000_000_000
 
 pub fn App.focus_field(mut m: App, id: FieldId) { m.focus_on(.Field(id)); code.select_all(mut m.fields[id.ix()].buf) }
 

@@ -168,6 +168,7 @@ pub fn App.toggle_drawer(mut m: App) {
 
 /// One event from the window. `ime` is the text of an input method event.
 pub fn Desk.on_host(mut d: Desk, ev: ui.engine.HostEvent, ime: str) {
+    if ev.kind != ui.engine.EV_MOVE && ev.kind != ui.engine.EV_RESIZE { d.app.touched = d.app.now }
     match ev.kind {
         ui.engine.EV_RESIZE => d.app.resize(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0),
         ui.engine.EV_MOVE => d.on_move(ev),

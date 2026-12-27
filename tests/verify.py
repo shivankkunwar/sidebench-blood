@@ -202,11 +202,14 @@ def fast_room_changes(w):
 
 @scenario
 def rests(w):
-    """Nothing moves, nothing is drawn: only the blinking caret may cost a frame."""
-    out = w.run("until repo-alpha\nwait 2500\nframes\nwait 4000\nframes\nopen README.md\nuntil Sidebench test\nclick Sidebench test\nwait 1500\nframes\nwait 4000\nframes")
+    """While you work only the blinking caret costs a frame. Ten seconds later it stops, and nothing is drawn at all."""
+    look = "wait {}\nframes\nwait 4000\nframes\n"
+    out = w.run("until repo-alpha\n" + look.format(2500) + look.format(11000) + "open README.md\nuntil Sidebench test\nclick Sidebench test\n" + look.format(1500) + look.format(9000))
     n = [int(x) for x in re.findall(r"frames (\d+)", out)]
-    need(n[1] - n[0] <= 14 and n[3] - n[2] <= 14, f"frames {n}")
-    w.note = f"{n[1] - n[0]} and {n[3] - n[2]} frames in 4 s"
+    d = [n[i + 1] - n[i] for i in range(0, 8, 2)]
+    w.note = f"frames in 4 s: {d[0]} and {d[2]} blinking, {d[1]} and {d[3]} at rest"
+    need(0 < d[0] <= 14 and 0 < d[2] <= 14, w.note)
+    need(d[1] <= 1 and d[3] <= 1, w.note)  # the script itself asks for one
 
 
 @scenario
@@ -715,6 +718,15 @@ def binary_and_huge(w):
     write(w.a, "wide.json", "[" + ",".join(str(i) for i in range(60000)) + "]\n")
     write(w.a, "tall.log", "".join(f"row {i}\n" for i in range(200000)))
     w.run("until repo-alpha\nopen data.bin\nwait 800\nshot binary\nopen wide.json\nuntil 0\nwait 500\nshot wide\nopen tall.log\nuntil row 20\nkey ctrl+end\nwheel 900 500 9000000\nuntil row 199999\nshot tall")
+
+
+@scenario
+def many_letters(w):
+    """More different characters than the first glyph sheet holds: all of them still show."""
+    rows = ["".join(chr(0x4E00 + r * 48 + c) for c in range(48)) for r in range(60)]
+    write(w.a, "han.txt", "\n".join(rows) + "\n")
+    w.run("until repo-alpha\nopen han.txt\nwait 1500\nshot\nwheel 900 500 800\nwait 1000\nshot more\nkey ctrl+home\nwait 800\nshot back", size="1600x1100")
+
 
 
 def main():
