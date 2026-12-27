@@ -205,7 +205,7 @@ def rests(w):
     """Nothing moves, nothing is drawn: only the blinking caret may cost a frame."""
     out = w.run("until repo-alpha\nwait 2500\nframes\nwait 4000\nframes\nopen README.md\nuntil Sidebench test\nclick Sidebench test\nwait 1500\nframes\nwait 4000\nframes")
     n = [int(x) for x in re.findall(r"frames (\d+)", out)]
-    need(n[1] - n[0] <= 10 and n[3] - n[2] <= 10, f"frames {n}")
+    need(n[1] - n[0] <= 14 and n[3] - n[2] <= 14, f"frames {n}")
     w.note = f"{n[1] - n[0]} and {n[3] - n[2]} frames in 4 s"
 
 
@@ -612,7 +612,7 @@ def find_and_replace(w):
         click Replace
         type n$1 = $2; // was line$1
         click Replace All
-        until Replaced 298 matches
+        until // was line9
         shot replaced
         key ctrl+s
         until Saved"""

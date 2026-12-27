@@ -31,6 +31,7 @@ Linux also needs Clang 19, [wgpu-native](https://github.com/gfx-rs/wgpu-native) 
 blood test core code app              # parts and single frames
 python3 tests/verify.py --shots shots # plays the real program: mouse, keys, shells, git; saves pictures
 python3 tests/measure.py --bin sidebench
+tools/package.sh                      # a zip, .dmg or .deb in dist/
 ```
 
 `sidebench --headless --script steps.txt` runs any steps without a window. The steps are listed in

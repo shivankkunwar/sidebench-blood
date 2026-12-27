@@ -52,13 +52,17 @@ jobs:
       - name: Numbers
         if: ${{ !cancelled() && hashFiles('build/sidebench*') != '' }}
         run: python tests/measure.py --bin build/sidebench.exe
-      - uses: actions/upload-artifact@v4
+      - name: Pack
+        run: bash tools/package.sh
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows-app
+          path: dist/
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
-          name: windows
-          path: |
-            build/*.exe
-            shots/
+          name: windows-pictures
+          path: shots/
 
   linux:
     runs-on: ubuntu-24.04
@@ -68,7 +72,7 @@ jobs:
       - name: Install libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev libdbus-1-dev mesa-vulkan-drivers fonts-dejavu xvfb
+          sudo apt-get install -y clang-19 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev libdbus-1-dev mesa-vulkan-drivers fonts-dejavu xvfb patchelf
           gh release download v29.0.1.1 -R gfx-rs/wgpu-native -p 'wgpu-linux-x86_64-release.zip'
           unzip -q wgpu-linux-x86_64-release.zip -d wgpu
           sudo cp -r wgpu/include/* /usr/local/include/
@@ -88,13 +92,17 @@ jobs:
       - name: Numbers
         if: ${{ !cancelled() && hashFiles('build/sidebench*') != '' }}
         run: python3 tests/measure.py --bin build/sidebench
-      - uses: actions/upload-artifact@v4
+      - name: Pack
+        run: bash tools/package.sh
+      - uses: actions/upload-artifact@v5
+        with:
+          name: linux-app
+          path: dist/
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
-          name: linux
-          path: |
-            build/sidebench
-            shots/
+          name: linux-pictures
+          path: shots/
 
   macos:
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.macos)
@@ -118,10 +126,29 @@ jobs:
       - name: Numbers
         if: ${{ !cancelled() && hashFiles('build/sidebench*') != '' }}
         run: python3 tests/measure.py --bin build/sidebench
-      - uses: actions/upload-artifact@v4
+      - name: Pack
+        run: bash tools/package.sh
+      - uses: actions/upload-artifact@v5
+        with:
+          name: macos-app
+          path: dist/
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
-          name: macos
-          path: |
-            build/sidebench
-            shots/
+          name: macos-pictures
+          path: shots/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: "*-app"
+          merge-multiple: true
+          path: dist
+      - run: |
+          gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --title "Sidebench $GITHUB_REF_NAME" --notes "Not signed yet. Windows: if SmartScreen warns, choose More info, then Run anyway. macOS, drag to Applications, then run once, xattr -cr /Applications/Sidebench.app"
