@@ -42,12 +42,12 @@ def main():
             continue
         for _ in range(o.runs):
             d = pathlib.Path(tempfile.mkdtemp(prefix="sb-measure-"))
-            (d / "steps.txt").write_text("move 700 400\nwait 20000\nframes\nquit\n")
+            (d / "steps.txt").write_text("move 700 400\nwait 27000\nframes\nquit\n")
             log = d / "metrics.jsonl"
             cmd = ([] if headless else wrap) + [str(exe), "--config", str(d / "cfg"), "--script", str(d / "steps.txt")] + (["--headless"] if headless else []) + [str(d)]
             t0 = time.time()
             p = subprocess.Popen(cmd, env=dict(os.environ, SIDEBENCH_METRICS_FILE=str(log)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            time.sleep(4)
+            time.sleep(14)  # by now the caret rests too
             pid = p.pid
             if wrap and not headless:
                 pid = int(subprocess.run(["pgrep", "-n", "-x", exe.name[:15]], capture_output=True, text=True).stdout or 0)

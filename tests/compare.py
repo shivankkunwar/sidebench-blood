@@ -4,7 +4,9 @@
     python3 tests/compare.py OLD_PROGRAM NEW_PROGRAM [--runs 5]
 
 Each run opens a real window on the same small git repository with one shell, notes when the program says
-it is ready, lets it rest 10 seconds, then adds up all its processes. Needs `pip install psutil`.
+it is ready, lets it rest 20 seconds, then adds up all its processes. `memory_mb` counts what
+several processes share once for each of them; `own_memory_mb` counts only what nobody shares, which is the
+fair number. Needs `pip install psutil`.
 """
 import argparse, json, os, pathlib, shutil, statistics, subprocess, tempfile, time
 import psutil
@@ -23,9 +25,9 @@ def tree(p):
     out = []
     for q in [p, *p.children(recursive=True)]:
         try:
-            m = q.memory_info()
+            m = q.memory_full_info()
             t = q.cpu_times()
-            out.append((q.name().lower(), m.rss / 2**20, getattr(m, "private", m.rss) / 2**20, t.user + t.system))
+            out.append((q.name().lower(), m.rss / 2**20, m.uss / 2**20, t.user + t.system))
         except psutil.Error:
             pass
     return out
@@ -46,7 +48,7 @@ def once(kind, exe):
             if name not in seen and f'"{name}"' in text:
                 seen[name] = (time.perf_counter() - t0) * 1000
         time.sleep(0.002)
-    time.sleep(10)
+    time.sleep(20)
     root = psutil.Process(p.pid)
     a = tree(root)
     time.sleep(6)
@@ -54,7 +56,7 @@ def once(kind, exe):
     own = [r for r in b if r[0] not in SHELLS]
     row = {
         "app": kind, "ready_ms": round(seen.get("boot_ready", -1)), "shell_ms": round(seen.get("pty_first_byte", -1)),
-        "memory_mb": round(sum(r[1] for r in own), 1), "private_mb": round(sum(r[2] for r in own), 1), "processes": len(own),
+        "memory_mb": round(sum(r[1] for r in own), 1), "own_memory_mb": round(sum(r[2] for r in own), 1), "processes": len(own),
         "with_shell_mb": round(sum(r[1] for r in b), 1),
         "idle_cpu_percent": round((sum(r[3] for r in own) - sum(r[3] for r in a if r[0] not in SHELLS)) / 6 * 100, 1),
     }

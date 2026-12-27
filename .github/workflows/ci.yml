@@ -3,7 +3,7 @@ name: CI
 # Linux and Windows on every push. macOS on request and for releases (its minutes cost ten times as much).
 on:
   push:
-    branches: [main, ci]
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
