@@ -576,7 +576,12 @@ priv fn in_scroll_lines(raw_b: i32, mods: u32, cell_h: f32, mut tracker: InputTr
     }
     let dy_pt: f32 = raw_b.to_f32() / 16.0
     let raw_lines: f32 = (dy_pt / in_DISCRETE_WHEEL_PT) * in_DISCRETE_LINES_PER_STEP
-    in_accum_scroll(raw_lines, mut tracker.discrete_scroll_accum_y)
+    let whole: i64 = in_accum_scroll(raw_lines, mut tracker.discrete_scroll_accum_y)
+    if whole == 0i64 && tracker.discrete_scroll_accum_y != 0.0 && (HostPlatform.current() is .MacOs) {
+        tracker.discrete_scroll_accum_y = 0.0
+        return if raw_b > 0i32 { 1i64 } else { -1i64 }
+    }
+    whole
 }
 
 priv fn in_make_key_event(key: vt.Key, mods: vt.KeyMods, action: vt.KeyAction, text: str) -> vt.KeyEvent {

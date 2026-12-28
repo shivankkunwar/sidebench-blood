@@ -199,6 +199,7 @@ priv fn emit_string_with_escapes(line: str, start: u64, end: u64, allow_escapes:
                     esc_end = i + 6u64
                 }
             }
+            while esc_end < end && (bytes[esc_end] & 0xC0u8) == 0x80u8 { esc_end += 1u64 }
             push_span(mut out, i.to_u32(), esc_end.to_u32(), .Escape)
             i = esc_end
             seg = esc_end
@@ -440,8 +441,20 @@ priv fn lex_css_line(in_block: bool, is_scss: bool, line: str, emit: bool, mut o
 // --- HTML / Vue / XML lexer (with <script> and <style> switching) ---
 
 priv fn eq_ascii_ci_at(line: str, at: u64, kw: str) -> bool {
-    if at + kw.len() > line.len() { return false }
-    std.text.eq_ignore_ascii_case(line[at..(at + kw.len())], kw)
+    let a: [u8] = line
+    let b: [u8] = kw
+    let klen: u64 = b.len
+    if at + klen > a.len { return false }
+    let i: u64 = 0u64
+    while i < klen {
+        let ca: u8 = a[at + i]
+        let cb: u8 = b[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+        i += 1u64
+    }
+    true
 }
 
 priv fn find_close_tag_ci(line: str, tag: str) -> Option<u64> {

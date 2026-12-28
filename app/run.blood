@@ -270,7 +270,7 @@ pub fn view_term(m: App, mut f: Frame, id: u32, on: bool) {
         let r = m.terms[t].r
         f.lift()
         f.fill(r.x, r.y, r.w, r.h, rgb(if on { 0x121212 } else { 0x0E0E0E }))
-        let _ = f.spot(r, .Pane(id), "Terminal ${id}", if m.terms[t].st.hover is .Some(_) { .Pointer } else { .Text })
+        let _ = f.spot(r, .Pane(id), "Terminal ${id}", if !(m.terms[t].st.term.modes().mouse_tracking is .None) { .Default } else if m.terms[t].st.hover is .Some(_) { .Pointer } else { .Text })
         f.pane(r, id)
     }
 }

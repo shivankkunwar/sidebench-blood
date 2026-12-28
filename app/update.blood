@@ -31,7 +31,12 @@ pub fn Desk.cursor(d: Desk) -> ui.PointerCursor {
         _ => {}
     }
     if d.frame.hit(d.x, d.y) is .Some(s) {
-        if s.act is .Pane(id) { if d.app.term_ix(id) is .Some(t) { return if d.app.terms[t].st.hover is .Some(_) { .Pointer } else { .Text } } }
+        if s.act is .Pane(id) {
+            if d.app.term_ix(id) is .Some(t) {
+                if !(d.app.terms[t].st.term.modes().mouse_tracking is .None) { return .Default }
+                return if d.app.terms[t].st.hover is .Some(_) { .Pointer } else { .Text }
+            }
+        }
         return s.cursor
     }
     .Default
@@ -61,7 +66,7 @@ pub fn Desk.draw(mut d: Desk) {
 }
 
 @derive(Copy, Eq, Show) pub enum Cmd {
-    ToggleRoom, RunRoom, ReviewRoom, NewSpace, OpenFolder, SplitRight, SplitBottom, Close, Sidebar, Explorer, Search, Git, Drawer, QuickOpen, Save,
+    ToggleRoom, RunRoom, ReviewRoom, NewSpace, OpenFolder, SplitRight, SplitBottom, Close, ClearTerm, Sidebar, Explorer, Search, Git, Drawer, QuickOpen, Save,
 }
 
 /// The app's own shortcuts. The main key is Alt on Windows and Linux and Cmd on macOS, so Ctrl
@@ -88,6 +93,7 @@ pub fn shortcut(code: i32, mods: u32, mac: bool, review: bool, in_term: bool) ->
         (100, false) => if review { .None } else { .Some(.SplitRight) },
         (100, true) => if review { .None } else { .Some(.SplitBottom) },
         (119, false) => .Some(.Close),
+        (107, false) => if in_term { .Some(.ClearTerm) } else { .None },
         (112, false) => .Some(.QuickOpen),
         (101, true) => .Some(.Explorer),
         (102, true) => .Some(.Search),
@@ -110,10 +116,11 @@ pub fn App.run_cmd(mut m: App, c: Cmd) {
         .SplitRight => m.apply(.SplitPane { id: pane, axis: .Row }),
         .SplitBottom => m.apply(.SplitPane { id: pane, axis: .Column }),
         .Close => {
-            if !m.reviewing() { m.apply(.ClosePane { id: pane }) }
+            if !m.reviewing() { if m.slots.len() > 1u64 { m.apply(.ClosePane { id: pane }) } }
             else if m.drawer && m.focus == .Term(QUICK + m.space_id()) { m.toggle_drawer() }
             else if m.active_tab() is .Some(t) { m.close_tab(t) }
         }
+        .ClearTerm => m.clear_term(),
         .Sidebar => { m.side = !m.side; m.dirty = true }
         .Explorer => m.show_view(.Explorer),
         .Search => m.show_view(.Search),
@@ -169,6 +176,10 @@ pub fn App.toggle_drawer(mut m: App) {
 /// One event from the window. `ime` is the text of an input method event.
 pub fn Desk.on_host(mut d: Desk, ev: ui.engine.HostEvent, ime: str) {
     if ev.kind != ui.engine.EV_MOVE && ev.kind != ui.engine.EV_RESIZE { d.app.touched = d.app.now }
+    if ev.kind == ui.engine.EV_MODS || ev.kind == ui.engine.EV_BLUR {
+        let held = if ev.kind == ui.engine.EV_MODS { ev.mods & 15u32 } else { 0u32 }
+        for i in 0u64..d.app.terms.len() { d.app.terms[i].keys.tracked_mods = held }
+    }
     match ev.kind {
         ui.engine.EV_RESIZE => d.app.resize(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0),
         ui.engine.EV_MOVE => d.on_move(ev),
@@ -224,6 +235,7 @@ fn Desk.to_term(mut d: Desk, id: u32, ev: ui.engine.HostEvent, ime: str) {
     let r = d.app.terms[ix].r
     let local = ev
     if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        if ev.kind != ui.engine.EV_UP && !(d.app.drag is .Term(_)) && !inside(r, d.x, d.y) { return }
         local.a = ev.a - (r.x * 16.0).to_i32()
         local.b = ev.b - (r.y * 16.0).to_i32()
     }
@@ -316,6 +328,8 @@ fn Desk.on_down(mut d: Desk, ev: ui.engine.HostEvent) {
 fn Desk.press_pane(mut d: Desk, id: u32, ev: ui.engine.HostEvent) {
     if id < QUICK && d.app.lay.spaces[d.app.six()].focused != id { d.app.apply(.FocusPane { id }) }
     d.app.focus_on(.Term(id))
+    let in_grid = match d.app.term_ix(id) { .Some(ix) => inside(d.app.terms[ix].r, d.x, d.y), .None => false }
+    if !in_grid { return }
     d.app.drag = .Term(id)
     d.to_term(id, ev, "")
 }
@@ -387,6 +401,7 @@ fn Desk.click_link(mut d: Desk, id: u32) {
     if std.f32.abs(d.x - d.click_x) > 3.0 || std.f32.abs(d.y - d.click_y) > 3.0 || d.clicks != 1u32 { return }
     let ix = d.app.term_ix(id) ?? d.app.terms.len()
     if ix == d.app.terms.len() { return }
+    if !(d.app.terms[ix].st.term.modes().mouse_tracking is .None) { return }
     let target = match d.app.terms[ix].st.hover { .Some(h) => Option<ui.terminal.LinkTarget>.Some(h.target.clone()), .None => Option<ui.terminal.LinkTarget>.None }
     if target is .Some(t) { if t is .File { line: .Some(_), .. } { d.app.open_link(id, t) } }
 }
@@ -407,6 +422,7 @@ fn Desk.click(mut d: Desk, act: Act) {
         .Tab(t) => d.app.pick_tab(t, d.clicks == 2u32),
         .CloseTab(t) => d.app.close_tab(t),
         .Ed(a) => d.app.ed_act(a),
+        .Media(a) => d.app.media_act(a),
         .Tree(a) => d.app.tree_act(a, d.clicks),
         .Search(a) => d.app.search_act(a),
         .Scm(a) => d.app.scm_act(a),
@@ -434,6 +450,10 @@ pub fn App.pick_view(mut m: App, v: ReviewView) {
 fn Desk.on_wheel(mut d: Desk, ev: ui.engine.HostEvent) {
     let act = match d.frame.hit(d.x, d.y) { .Some(s) => s.act, .None => Act.None }
     if act is .Pane(id) { d.to_term(id, ev, ""); return }
+    if d.app.tab_shows_media() && (ev.mods & 1u32) != 0u32 && inside(d.app.code_area(), d.x, d.y) {
+        if ev.b > 0i32 { d.app.media_act(.ZoomIn) } else if ev.b < 0i32 { d.app.media_act(.ZoomOut) }
+        return
+    }
     let dx: f32 = 0.0
     let dy: f32 = 0.0
     if ui.engine.HostEvent.input(ev, d.x, d.y) is .Some(.Wheel { dy: wy, dx: wx, precise, .. }) {
@@ -469,7 +489,10 @@ fn Desk.on_key(mut d: Desk, ev: ui.engine.HostEvent) {
     match d.app.focus {
         .Term(id) => d.to_term(id, ev, ""),
         .Field(id) => { let _ = d.app.key_field(id, ev.a, mods) }
-        .Editor => { let _ = d.app.key_editor(ev.a, mods) }
+        .Editor => {
+            if d.app.tab_shows_media() { let _ = d.app.key_media(ev.a, mods) }
+            else { let _ = d.app.key_editor(ev.a, mods) }
+        }
         .Tree => { let _ = d.app.key_tree(ev.a, mods) }
         .None => {}
     }
@@ -494,7 +517,7 @@ pub fn App.type_text(mut m: App, s: str) {
             swap_sel(mut m.fields[id.ix()].buf, t)
             m.field_changed(id)
         }
-        .Editor => m.type_in_editor(s),
+        .Editor => if !m.tab_shows_media() { m.type_in_editor(s) },
         _ => {}
     }
     m.dirty = true

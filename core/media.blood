@@ -1,0 +1,393 @@
+/// Media & document asset loading: raster images (PNG/JPEG/WebP/GIF/BMP/ICO/QOI/PPM),
+/// SVG (raster + editable text Doc), and PDF (cross-platform rasterizer + metadata fallback).
+namespace core
+
+const MAX_DISPLAY_DIM: u32 = 2048u32
+const MAX_MEDIA_BYTES: u64 = 64_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind { Image, Svg, Pdf }
+
+@derive(Eq, Show)
+pub struct MediaAsset {
+    pub kind: MediaKind,
+    pub format: str,
+    pub file_bytes: u64,
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+    pub page: u32,
+    pub pages: u32,
+    pub note: str,
+    pub text_preview: str,
+    pub doc: Option<Doc>,
+}
+
+priv fn ext_lower(path: str) -> str {
+    let dot = path.rfind(".") ?? 0u64
+    if dot == 0u64 || dot + 1u64 >= path.len() { return "" }
+    to_ascii_lower(path[dot + 1u64..path.len()].clone())
+}
+
+pub fn media_kind_for(path: str) -> Option<MediaKind> {
+    match ext_lower(path) {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "qoi" | "ppm" | "pnm"
+        | "heic" | "heif" | "avif" | "tif" | "tiff" | "icns" => .Some(.Image),
+        "svg" => .Some(.Svg),
+        "pdf" => .Some(.Pdf),
+        _ => .None,
+    }
+}
+
+priv fn format_name(f: image.Format) -> str {
+    match f {
+        .Png => "PNG",
+        .Jpeg => "JPEG",
+        .Gif => "GIF",
+        .Webp => "WebP",
+        .Bmp => "BMP",
+        .Qoi => "QOI",
+        .Ppm => "PPM",
+    }
+}
+
+priv fn fit_down(move img: image.Image) -> (u32, u32, Vec<u8>) {
+    if img.w <= MAX_DISPLAY_DIM && img.h <= MAX_DISPLAY_DIM {
+        return (img.w, img.h, img.pixels)
+    }
+    let scale = std.f64.min(MAX_DISPLAY_DIM.to_f64() / img.w.to_f64(), MAX_DISPLAY_DIM.to_f64() / img.h.to_f64())
+    let nw = std.num.max(1u32, std.f64.round(img.w.to_f64() * scale).to_u32())
+    let nh = std.num.max(1u32, std.f64.round(img.h.to_f64() * scale).to_u32())
+    let orig_w = img.w
+    let orig_h = img.h
+    let resized = try {
+        let r = image.resize(img, nw, nh)?
+        Option<(u32, u32, Vec<u8>)>.Some((r.w, r.h, r.pixels))
+    } catch {
+        _ => .None,
+    }
+    match move resized {
+        .Some(t) => t,
+        .None => (orig_w, orig_h, []),
+    }
+}
+
+priv fn u16_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32)
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+/// Decode a Windows `.ico` file by picking its largest entry (embedded PNG or 32/24-bit DIB).
+priv fn decode_ico_bytes(b: [u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if b.len < 22u64 || u16_le(b, 0u64) != 0u32 || u16_le(b, 2u64) != 1u32 { return .None }
+    let count = u16_le(b, 4u64).to_u64()
+    if count == 0u64 || 6u64 + count * 16u64 > b.len { return .None }
+    let best_off = 0u64
+    let best_len = 0u64
+    let best_score = 0u64
+    for i in 0u64..count {
+        let base = 6u64 + i * 16u64
+        let ew = if b[base] == 0u8 { 256u64 } else { b[base].to_u64() }
+        let eh = if b[base + 1u64] == 0u8 { 256u64 } else { b[base + 1u64].to_u64() }
+        let bpp = u16_le(b, base + 6u64).to_u64()
+        let len = u32_le(b, base + 8u64).to_u64()
+        let off = u32_le(b, base + 12u64).to_u64()
+        if off + len > b.len || len < 8u64 { continue }
+        let score = ew * eh * 64u64 + bpp
+        if score >= best_score { best_score = score; best_off = off; best_len = len }
+    }
+    if best_len == 0u64 { return .None }
+    let entry = b[best_off..best_off + best_len]
+    // Embedded PNG?
+    if entry.len >= 8u64 && entry[0u64] == 0x89u8 && entry[1u64] == 0x50u8 && entry[2u64] == 0x4Eu8 && entry[3u64] == 0x47u8 {
+        return try {
+            let img = image.decode(entry, image.Caps.default())?
+            Option<(u32, u32, Vec<u8>)>.Some((img.w, img.h, img.pixels))
+        } catch {
+            _ => .None,
+        }
+    }
+    // Embedded BITMAPINFOHEADER DIB (32-bit BGRA or 24-bit BGR, bottom-up).
+    if entry.len < 40u64 { return .None }
+    let hdr = u32_le(entry, 0u64).to_u64()
+    if hdr < 40u64 || hdr >= entry.len { return .None }
+    let w = u32_le(entry, 4u64)
+    let raw_h = u32_le(entry, 8u64)
+    let h = raw_h / 2u32
+    let bpp = u16_le(entry, 14u64)
+    if w == 0u32 || h == 0u32 || w > 1024u32 || h > 1024u32 || (bpp != 32u32 && bpp != 24u32) { return .None }
+    let stride = (((w * bpp) + 31u32) / 32u32 * 4u32).to_u64()
+    let need = hdr + stride * h.to_u64()
+    if need > entry.len { return .None }
+    let rgba: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u64..h.to_u64() {
+        let src_row = hdr + (h.to_u64() - 1u64 - y) * stride
+        for x in 0u64..w.to_u64() {
+            let p = src_row + x * (bpp.to_u64() / 8u64)
+            let bl = entry[p]
+            let g = entry[p + 1u64]
+            let r = entry[p + 2u64]
+            let a = if bpp == 32u32 { entry[p + 3u64] } else { 255u8 }
+            rgba.push(r); rgba.push(g); rgba.push(bl); rgba.push(a)
+        }
+    }
+    .Some((w, h, rgba))
+}
+
+pub fn decode_image_bytes(bytes: [u8], path: str) -> MediaAsset {
+    let ext = ext_lower(path)
+    let file_bytes = bytes.len
+    if ext == "ico" {
+        if decode_ico_bytes(bytes) is .Some((w, h, rgba)) {
+            return MediaAsset {
+                kind: .Image, format: "ICO", file_bytes, orig_w: w, orig_h: h, w, h, rgba,
+                page: 1u32, pages: 1u32, note: "", text_preview: "", doc: .None,
+            }
+        }
+    }
+    let caps = image.Caps { max_pixels: 40_000_000u64, max_chunks: 8192u64 }
+    let hdr_opt = try { Option<image.Header>.Some(image.inspect(bytes, caps)?) } catch { _ => .None }
+    let img_opt = try { Option<image.Image>.Some(image.decode(bytes, caps)?) } catch { _ => .None }
+    if move img_opt is .Some(img) {
+        let fmt = match hdr_opt { .Some(h) => format_name(h.format), .None => std.text.ascii_upper_str(ext.clone()) }
+        let ow = img.w
+        let oh = img.h
+        let (dw, dh, rgba) = fit_down(move img)
+        return MediaAsset {
+            kind: .Image, format: fmt, file_bytes, orig_w: ow, orig_h: oh, w: dw, h: dh, rgba,
+            page: 1u32, pages: 1u32, note: "", text_preview: "", doc: .None,
+        }
+    }
+    let fmt = if ext.is_empty() { "IMAGE" } else { std.text.ascii_upper_str(ext) }
+    MediaAsset {
+        kind: .Image, format: fmt, file_bytes, orig_w: 0u32, orig_h: 0u32, w: 0u32, h: 0u32, rgba: [],
+        page: 1u32, pages: 1u32, note: "Could not decode image format directly.", text_preview: "", doc: .None,
+    }
+}
+
+/// Fast pure-Blood PDF page counter scanning raw bytes directly (no UTF-8 copy).
+pub fn count_pdf_pages(b: [u8]) -> u32 {
+    let n = b.len
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 5u64 < n {
+        if b[i] == 47u8 && b[i + 1u64] == 84u8 && b[i + 2u64] == 121u8 && b[i + 3u64] == 112u8 && b[i + 4u64] == 101u8 {
+            let j = i + 5u64
+            while j < n && (b[j] == 32u8 || b[j] == 9u8 || b[j] == 10u8 || b[j] == 13u8) { j += 1u64 }
+            if j + 5u64 <= n && b[j] == 47u8 && b[j + 1u64] == 80u8 && b[j + 2u64] == 97u8 && b[j + 3u64] == 103u8 && b[j + 4u64] == 101u8 {
+                let after = if j + 5u64 < n { b[j + 5u64] } else { 32u8 }
+                // Exclude `/Pages` and `/PageLayout` etc.
+                let is_alpha = (after >= 65u8 && after <= 90u8) || (after >= 97u8 && after <= 122u8)
+                if !is_alpha { count += 1u32 }
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    if count == 0u32 { 1u32 } else { count }
+}
+
+/// Extract readable printable ASCII text literals followed by PDF text-showing operators (`Tj`, `TJ`, `'`).
+priv fn extract_pdf_text_preview(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let n = bytes.len
+    let i = 0u64
+    while i < n && out.len() < 1200u64 {
+        if bytes[i] != 40u8 { i += 1u64; continue }
+        i += 1u64
+        let start = i
+        let depth = 1u32
+        let printable = true
+        let tmp = std.bytes.Bytes.with_capacity(64u64)
+        while i < n && depth > 0u32 {
+            let ch = bytes[i]
+            if ch == 92u8 && i + 1u64 < n { i += 2u64; continue }
+            if ch == 40u8 { depth += 1u32; i += 1u64; continue }
+            if ch == 41u8 { depth -= 1u32; i += 1u64; continue }
+            if ch >= 32u8 && ch <= 126u8 {
+                if tmp.len() < 256u64 { tmp.push_byte(ch) }
+            } else if ch != 9u8 && ch != 10u8 && ch != 13u8 {
+                printable = false
+            }
+            i += 1u64
+        }
+        if !printable || tmp.len() == 0u64 || start >= i { continue }
+        let k = i
+        let limit = std.num.min(n, k + 24u64)
+        let is_text_op = false
+        while k < limit {
+            let c = bytes[k]
+            if c == 39u8 { is_text_op = true; break }
+            if c == 84u8 && k + 1u64 < n && (bytes[k + 1u64] == 106u8 || bytes[k + 1u64] == 74u8) { is_text_op = true; break }
+            if c == 10u8 || c == 13u8 { break }
+            k += 1u64
+        }
+        if is_text_op {
+            if out.len() > 0u64 { out.push_byte(32u8) }
+            out.push_bytes(tmp.view_of())
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    s.trim().clone()
+}
+
+priv fn pdfinfo_pages(full: str, cwd: str) -> Option<u32> needs { std.sys.Process } {
+    let raw = try_pdf_cmd("pdfinfo", [full.clone()], cwd) ?? return .None
+    let txt = std.text.from_utf8_lossy(raw.view_of())
+    for line in txt.lines() {
+        let t = line.trim()
+        if t.starts_with("Pages:") {
+            let rest = t[6u64..t.len()].trim()
+            let p = std.text.parse_u64(rest) ?? 0u64
+            if p > 0u64 && p < 100_000u64 { return .Some(p.to_u32()) }
+        }
+    }
+    .None
+}
+
+/// Open a workspace file with the operating system's default application.
+pub fn open_external(root: str, rel: str) needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    let full = resolve_inside(root, rel)?
+    let os = std.os.target_os()
+    let (prog, arg) = if os == 1u8 {
+        ("open", full.clone())
+    } else if os == 2u8 {
+        ("explorer.exe", full.replace("/", "\\"))
+    } else {
+        ("xdg-open", full.clone())
+    }
+    let cmd = std.sys.Command {
+        program: prog.clone(),
+        args: [arg],
+        cwd: root.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 10_000_000_000u64,
+    }
+    let out = try {
+        std.sys.run_bytes(cmd, 0u64)?
+    } catch {
+        e => fail Fail { message: "cannot launch ${prog}: ${io_text(e)}" },
+    }
+    // explorer.exe routinely exits with status 1 even on success.
+    if os != 2u8 && !exit_ok(out.status) {
+        fail Fail { message: "failed to open ${rel} externally" }
+    }
+}
+
+priv fn try_pdf_cmd(prog: str, move args: Vec<str>, cwd: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: prog.clone(),
+        args,
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15_000_000_000u64,
+    }
+    let out = try {
+        Option<std.sys.BytesOutput>.Some(std.sys.run_bytes(cmd, 0u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(o) = move out else { return .None }
+    if !exit_ok(o.status) || o.stdout.len() < 16u64 { return .None }
+    .Some(o.stdout)
+}
+
+/// Render one PDF page via external CLI renderer on Linux/Windows when available.
+priv fn render_pdf_cli(full: str, cwd: str, page: u32) -> Option<(u32, u32, Vec<u8>)> needs { std.sys.Process } {
+    let ps = "${page}"
+    // 1) pdftoppm (poppler-utils on Linux / Homebrew / MSYS2)
+    let png_opt = try_pdf_cmd("pdftoppm", ["-png", "-r", "144", "-f", ps.clone(), "-l", ps.clone(), "-singlefile", full.clone()], cwd)
+    // 2) mutool (MuPDF)
+    if png_opt is .None {
+        png_opt = try_pdf_cmd("mutool", ["draw", "-F", "png", "-r", "144", "-o", "-", full.clone(), ps.clone()], cwd)
+    }
+    // 3) gs (Ghostscript)
+    if png_opt is .None {
+        let gs = if std.os.target_os() == 2u8 { "gswin64c" } else { "gs" }
+        png_opt = try_pdf_cmd(gs, ["-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=png16m", "-r144", "-dFirstPage=${page}", "-dLastPage=${page}", "-sOutputFile=-", full.clone()], cwd)
+    }
+    let .Some(png) = move png_opt else { return .None }
+    let img_opt = try {
+        let img = image.decode(png.view_of(), image.Caps.default())?
+        Option<image.Image>.Some(move img)
+    } catch {
+        _ => .None,
+    }
+    match move img_opt {
+        .Some(img) => .Some(fit_down(move img)),
+        .None => .None,
+    }
+}
+
+pub fn open_media(root: str, rel: str, page: u32) -> MediaAsset needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    let full = resolve_inside(root, rel)?
+    let st = try { std.sys.Fs.stat(full)? } catch { e => fail Fail { message: "stat failed for ${rel}: ${io_text(e)}" } }
+    if st.len > MAX_MEDIA_BYTES {
+        fail Fail { message: "file too large to preview (${st.len / 1_048_576u64} MB)" }
+    }
+    let kind = media_kind_for(rel) ?? .Image
+    match kind {
+        .Svg => {
+            let doc = open_doc(root, rel)?
+            let ras = render_svg(doc.text, 1024u32)
+            MediaAsset {
+                kind: .Svg,
+                format: "SVG",
+                file_bytes: st.len,
+                orig_w: ras.orig_w,
+                orig_h: ras.orig_h,
+                w: ras.w,
+                h: ras.h,
+                rgba: ras.rgba,
+                page: 1u32,
+                pages: 1u32,
+                note: "",
+                text_preview: "",
+                doc: .Some(move doc),
+            }
+        }
+        .Image => {
+            let bytes = try { std.sys.Fs.read(full)? } catch { e => fail Fail { message: "read failed for ${rel}: ${io_text(e)}" } }
+            decode_image_bytes(bytes.view_of(), rel)
+        }
+        .Pdf => {
+            let bytes = try { std.sys.Fs.read(full)? } catch { e => fail Fail { message: "read failed for ${rel}: ${io_text(e)}" } }
+            let pages = if std.os.target_os() != 1u8 {
+                pdfinfo_pages(full.clone(), root) ?? count_pdf_pages(bytes.view_of())
+            } else {
+                count_pdf_pages(bytes.view_of())
+            }
+            let clamped = std.num.clamp(if page == 0u32 { 1u32 } else { page }, 1u32, pages)
+            if std.os.target_os() != 1u8 {
+                if render_pdf_cli(full, root, clamped) is .Some((w, h, rgba)) {
+                    return MediaAsset {
+                        kind: .Pdf, format: "PDF", file_bytes: st.len, orig_w: w, orig_h: h, w, h, rgba,
+                        page: clamped, pages, note: "", text_preview: "", doc: .None,
+                    }
+                }
+            }
+            let note = if std.os.target_os() == 1u8 {
+                "Could not render PDF (it may be locked or damaged). Click Open to view in Preview."
+            } else {
+                "PDF renderer unavailable on this system (install poppler-utils / mupdf, or click Open)."
+            }
+            MediaAsset {
+                kind: .Pdf, format: "PDF", file_bytes: st.len, orig_w: 0u32, orig_h: 0u32, w: 0u32, h: 0u32, rgba: [],
+                page: clamped, pages,
+                note,
+                text_preview: extract_pdf_text_preview(bytes.view_of()),
+                doc: .None,
+            }
+        }
+    }
+}

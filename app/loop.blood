@@ -38,6 +38,8 @@ struct Run {
     ime: ui.Rect
     metrics: str
     metrics_path: str
+    media_id: ui.ImageId
+    media_key: (u32, u64)
 }
 
 fn bind_fonts(mut sh: ui.Window, dir: str, headless: bool) -> (TermFont, Gauge) needs { ui.WindowHost, std.sys.Fs } {
@@ -96,7 +98,7 @@ pub fn run(move opt: Options) -> u8
     if opt.folder is .Some(f) { show_folder(mut lay, f) }
     let prefs = core.Prefs.load(std.path.join_in(flavor, opt.dir, "prefs.json"))
     let mode = if opt.headless { ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x } } else {
-        ui.SurfaceMode.Standard { start_hidden: true, unified_toolbar: false, tabbed: false, min_w_pt: 820.0, min_h_pt: 540.0 }
+        ui.SurfaceMode.Standard { start_hidden: true, unified_toolbar: false, tabbed: true, min_w_pt: 820.0, min_h_pt: 540.0 }
     }
     let sh = ui.Window.open(opt.w, opt.h, "Sidebench", ui.tokens.Theme.Dark, mode)
     if !sh.is_open() { complain("cannot open a window"); return 2u8 }
@@ -112,6 +114,7 @@ pub fn run(move opt: Options) -> u8
     let r = Run {
         sh: move sh, scene: move scene, desk: Desk.new(move app, move gauge), opt: move opt, launch: default_shell(), drawn_at: 0u64, drawn: false, frames: 0u64, shown: false,
         ime: ui.Rect.zero(), metrics: "", metrics_path: std.sys.Env.var("SIDEBENCH_METRICS_FILE") ?? "",
+        media_id: ui.ImageId.none(), media_key: (0u32, 0u64),
     }
     let poll = try {
         let p = std.sys.Poll.open()?
@@ -150,11 +153,12 @@ pub fn run(move opt: Options) -> u8
         replies.release()
         mux_release_shared(move shared)
     } else { complain("cannot start the terminal thread") }
-    let Run { sh, scene, desk, .. } = move r
+    let Run { sh, scene, desk, media_id, .. } = move r
     let Desk { app, .. } = move desk
     let App { lay, prefs, terms, lay_dirty, .. } = move app
     if lay_dirty { save(layout_path, lay) }
     try { prefs.save_if_dirty()? } catch { core.Fail { .. } => {} }
+    if !media_id.is_none() { sh.release_image(media_id) }
     for i in 0u64..terms.len() { terms[i].st.release_gpu_media(mut sh) }
     scene.close()
     sh.close()
@@ -174,13 +178,71 @@ fn print_out(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(std
 
 fn save(path: str, lay: core.Layout) needs { std.sys.Fs } { try { core.save_layout(path, lay)? } catch { core.Fail { .. } => {} } }
 
+/// Native macOS CoreGraphics PDF / ImageIO rasterizer fallback called on worker threads.
+fn enhance_media_mac(cwd: str, rel: str, page: u32, move done: core.Done) -> core.Done needs { std.sys.Fs, HostPost } {
+    if !on_mac() { return done }
+    let asset = match move done {
+        .OpenedMedia(a) => a,
+        other => return other,
+    }
+    if !asset.rgba.is_empty() && asset.kind != .Pdf { return .OpenedMedia(move asset) }
+    let full = std.path.join_in(std.path.host_flavor(), cwd, rel)
+    let pbytes = std.bytes.of_str(full)
+    if asset.kind == .Pdf {
+        let pages = HostPost.pdf_pages_mac(pbytes.view_of())
+        if pages <= 0i32 { return .OpenedMedia(move asset) }
+        let p = std.num.clamp(if page == 0u32 { 1u32 } else { page }, 1u32, pages.to_u32())
+        let wh: [u32; 4] = [0u32; 4]
+        let cap: u64 = 16_777_216u64 // 2048x2048x4
+        let buf = Vec.with_capacity_u8(cap)
+        let wrote = buf.write_zeroed_u8(cap, { mut dst: [u8] =>
+            let rc = HostPost.pdf_render_mac(pbytes.view_of(), p.to_i32(), 2048i32, mut wh, mut dst)
+            if rc > 0i64 { rc.to_u64() } else { 0u64 }
+        })
+        if wrote > 0u64 && wh[0] > 0u32 && wh[1] > 0u32 {
+            asset.pages = pages.to_u32()
+            asset.page = p
+            asset.orig_w = wh[0]
+            asset.orig_h = wh[1]
+            asset.w = wh[0]
+            asset.h = wh[1]
+            asset.rgba = move buf
+            asset.note = ""
+        }
+        return .OpenedMedia(move asset)
+    }
+    if asset.kind == .Image && asset.rgba.is_empty() {
+        let wh: [u32; 4] = [0u32; 4]
+        let cap: u64 = 16_777_216u64
+        let buf = Vec.with_capacity_u8(cap)
+        let wrote = buf.write_zeroed_u8(cap, { mut dst: [u8] =>
+            let rc = HostPost.image_decode_mac(pbytes.view_of(), 2048i32, mut wh, mut dst)
+            if rc > 0i64 { rc.to_u64() } else { 0u64 }
+        })
+        if wrote > 0u64 && wh[0] > 0u32 && wh[1] > 0u32 {
+            asset.w = wh[0]
+            asset.h = wh[1]
+            asset.orig_w = if wh[2] > 0u32 { wh[2] } else { wh[0] }
+            asset.orig_h = if wh[3] > 0u32 { wh[3] } else { wh[1] }
+            asset.rgba = move buf
+            asset.note = ""
+        }
+    }
+    .OpenedMedia(move asset)
+}
+
 /// A job thread: git, files and searches, one after another.
 fn work(host: u64, asks: std.sync.Channel<Ask>, replies: std.sync.Channel<Reply>) needs { std.sys.Fs, std.sys.Process, std.sys.Net, HostPost } {
     let _ = HostPost.hidden_console()
     loop {
         let ask = try { asks.recv()? } catch { std.sync.ChannelClosed {} => return }
         let Ask { space, tag, cwd, job } = move ask
+        let media_req: Option<(str, u32)> = match job {
+            .OpenMedia { rel, page } => .Some((rel.clone(), page)),
+            _ => .None,
+        }
         let done = core.run_job(cwd, move job)
+        if media_req is .Some((rel, page)) { done = enhance_media_mac(cwd, rel, page, move done) }
         let _ = replies.send(Reply { space, tag: move tag, cwd: move cwd, done: move done })
         let _ = wake_ui(host)
     }
@@ -287,7 +349,7 @@ fn Run.carry_out(mut r: Run, shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShare
             match move o {
                 .Spawn { id } => r.spawn(id, shared, waker),
                 .Send { run, bytes } => mux_push_cmd(shared, waker, .Send { mux_id: run, bytes: move bytes }),
-                .Resize { run, size } => mux_push_cmd(shared, waker, .Resize { mux_id: run, size, pixels: .None }),
+                .Resize { run, size, pixels } => mux_push_cmd(shared, waker, .Resize { mux_id: run, size, pixels }),
                 .Kill { run } => mux_push_cmd(shared, waker, .Remove { mux_id: run }),
                 .Job { space, tag, cwd, job } => { let _ = asks.send(Ask { space, tag: move tag, cwd: move cwd, job: move job }) }
                 .Url(u) => { try { ui.desktop.open_url(u)? } catch { _ => r.desk.app.say("Cannot open ${u}") } }
@@ -309,9 +371,10 @@ fn Run.spawn(mut r: Run, id: u32, shared: std.sync.Shared<std.sync.Mutex<Vec<Mux
     let ix = r.desk.app.term_ix(id) ?? return
     let run = r.desk.app.terms[ix].run
     let size = r.desk.app.terms[ix].st.term.size()
+    let pixels = r.desk.app.terms[ix].st.term.pixel_size()
     let cwd = r.desk.app.terms[ix].cwd.clone()
     try {
-        let s = ui.terminal.LocalSession.spawn_with_env(r.launch.program, r.launch.args.view_of(), cwd, size, r.launch.env.view_of())?
+        let s = ui.terminal.LocalSession.spawn_with_env(r.launch.program, r.launch.args.view_of(), cwd, size, r.launch.env.view_of(), .None, [], pixels)?
         mux_push_cmd(shared, waker, .Add { mux_id: run, local: move s })
         let first = startup_line(r.desk.app.pinned(id))
         if !first.is_empty() { mux_push_cmd(shared, waker, .Send { mux_id: run, bytes: std.bytes.Bytes.from_vec(std.bytes.of_str(first)) }) }
@@ -347,8 +410,40 @@ fn Run.wait_ms(r: Run, now: u64) -> u64 {
     if r.scene.wants_frame() { std.num.min(ms, 16u64) } else { ms }
 }
 
+/// Upload or replace the GPU texture for the active media tab, reusing one slot.
+fn Run.sync_media_gpu(mut r: Run) needs { ui.WindowHost } {
+    let uid = r.desk.app.active_tab() ?? return
+    let (b, t) = r.desk.app.find_tab(uid) ?? return
+    if !r.desk.app.tab_shows_media() { return }
+    let .Some(med) = std.mem.replace(mut r.desk.app.benches[b].tabs[t].media, .None) else { return }
+    let key = (uid, med.tex_gen)
+    if !med.rgba.is_empty() && med.w > 0u32 && med.h > 0u32 && (key != r.media_key || med.tex_id.is_none()) {
+        let id = if r.media_id.is_none() {
+            r.sh.upload_image(med.rgba.view_of(), med.w.to_u64(), med.h.to_u64())
+        } else {
+            let next = r.sh.replace_image(r.media_id, med.rgba.view_of(), med.w.to_u64(), med.h.to_u64())
+            if next.is_none() {
+                r.sh.release_image(r.media_id)
+                r.media_id = ui.ImageId.none()
+                r.media_key = (0u32, 0u64)
+                r.sh.upload_image(med.rgba.view_of(), med.w.to_u64(), med.h.to_u64())
+            } else { next }
+        }
+        if !id.is_none() {
+            r.media_id = id
+            r.media_key = key
+            med.tex_id = id
+            r.desk.app.dirty = true
+        }
+    } else if key == r.media_key && !r.media_id.is_none() {
+        med.tex_id = r.media_id
+    }
+    r.desk.app.benches[b].tabs[t].media = .Some(move med)
+}
+
 /// Draw when something changed.
 fn Run.present(mut r: Run, now: u64, began: u64) needs { ui.WindowHost, std.sys.Clock } {
+    r.sync_media_gpu()
     let shells = false
     for i in 0u64..r.desk.app.terms.len() {
         if !r.desk.app.terms[i].seen { continue }

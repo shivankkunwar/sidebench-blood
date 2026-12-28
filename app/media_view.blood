@@ -1,0 +1,355 @@
+/// Media & document viewer for the Review room: images (PNG/JPEG/WebP/GIF/BMP/ICO/etc.),
+/// SVG (visual preview + live Code toggle), and PDF (page navigation + zoom).
+namespace sidebench
+
+@derive(Copy, Eq, Show)
+pub enum MediaAct {
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    Zoom100,
+    PrevPage,
+    NextPage,
+    ToggleCode,
+    OpenExternal,
+}
+
+pub struct Media {
+    kind: core.MediaKind
+    format: str
+    file_bytes: u64
+    orig_w: u32
+    orig_h: u32
+    w: u32
+    h: u32
+    rgba: Vec<u8>
+    tex_gen: u64
+    tex_id: ui.ImageId
+    page: u32
+    pages: u32
+    /// 0.0 = fit to viewport; > 0.0 = explicit scale factor (1.0 = 100%).
+    zoom: f32
+    show_code: bool
+    note: str
+    text_preview: str
+}
+
+pub const MEDIA_BAR_H: f32 = 34.0
+
+pub fn App.tab_shows_media(m: App) -> bool {
+    let (b, t) = m.find_tab(m.active_tab() ?? 0u32) ?? return false
+    if m.benches[b].tabs[t].mode != .File { return false }
+    match m.benches[b].tabs[t].media {
+        .Some(med) => !med.show_code,
+        .None => false,
+    }
+}
+
+pub fn App.tab_is_svg_code(m: App) -> bool {
+    let (b, t) = m.find_tab(m.active_tab() ?? 0u32) ?? return false
+    if m.benches[b].tabs[t].mode != .File { return false }
+    match m.benches[b].tabs[t].media {
+        .Some(med) => med.kind == .Svg && med.show_code,
+        .None => false,
+    }
+}
+
+fn App.put_media(mut m: App, b: u64, t: u64, move asset: core.MediaAsset) {
+    let prev_zoom: f32 = 0.0
+    let prev_code: bool = false
+    if m.benches[b].tabs[t].media is .Some(old) {
+        prev_zoom = old.zoom
+        prev_code = old.show_code
+    }
+    let core.MediaAsset { kind, format, file_bytes, orig_w, orig_h, w, h, rgba, page, pages, note, text_preview, doc } = move asset
+    if move doc is .Some(d) {
+        m.put_text(b, t, .None, .Some(move d), "")
+    }
+    m.media_seq += 1u64
+    m.benches[b].tabs[t].media = .Some(Media {
+        kind, format, file_bytes, orig_w, orig_h, w, h, rgba,
+        tex_gen: m.media_seq, tex_id: ui.ImageId.none(),
+        page, pages, zoom: prev_zoom, show_code: prev_code && kind == .Svg,
+        note, text_preview,
+    })
+    m.scroll_to(.EdY, 0.0)
+    m.scroll_to(.EdX, 0.0)
+    m.dirty = true
+}
+
+/// Re-rasterize an SVG tab's preview from its current editor text (only when preview is active).
+fn App.refresh_svg_preview(mut m: App, b: u64, t: u64) {
+    let src = match m.benches[b].tabs[t].ed {
+        .Some(e) => e.right.text(),
+        .None => return,
+    }
+    let .Some(med) = std.mem.replace(mut m.benches[b].tabs[t].media, .None) else { return }
+    if med.kind == .Svg && !med.show_code {
+        let ras = core.render_svg(src, 1024u32)
+        m.media_seq += 1u64
+        med.orig_w = ras.orig_w
+        med.orig_h = ras.orig_h
+        med.w = ras.w
+        med.h = ras.h
+        med.rgba = ras.rgba
+        med.tex_gen = m.media_seq
+        med.tex_id = ui.ImageId.none()
+        med.file_bytes = src.len()
+    }
+    m.benches[b].tabs[t].media = .Some(move med)
+    m.dirty = true
+}
+
+fn fit_scale_for(view_w: f32, view_h: f32, img_w: f32, img_h: f32) -> f32 {
+    if img_w <= 0.0 || img_h <= 0.0 { return 1.0 }
+    let pad_w = std.f32.max(32.0, view_w - 40.0)
+    let pad_h = std.f32.max(32.0, view_h - 40.0)
+    let s = std.f32.min(pad_w / img_w, pad_h / img_h)
+    std.f32.min(1.0, std.f32.max(0.05, s))
+}
+
+fn next_zoom(cur: f32, up: bool) -> f32 {
+    let steps: [f32; 11] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]
+    if up {
+        for s in steps { if s > cur + 0.02 { return s } }
+        return 8.0
+    }
+    let i = steps.len()
+    while i > 0u64 {
+        i -= 1u64
+        if steps[i] < cur - 0.02 { return steps[i] }
+    }
+    std.f32.min(cur, 0.25)
+}
+
+pub fn App.media_act(mut m: App, a: MediaAct) {
+    let uid = m.active_tab() ?? return
+    let (b, t) = m.find_tab(uid) ?? return
+    let .Some(med) = std.mem.replace(mut m.benches[b].tabs[t].media, .None) else { return }
+    let area = m.code_area()
+    let canvas_h = std.f32.max(1.0, area.h - MEDIA_BAR_H)
+    let base_w = if med.orig_w > 0u32 && med.kind == .Image { med.orig_w.to_f32() } else { med.w.to_f32() }
+    let base_h = if med.orig_h > 0u32 && med.kind == .Image { med.orig_h.to_f32() } else { med.h.to_f32() }
+    let eff = if med.zoom > 0.0 { med.zoom } else { fit_scale_for(area.w, canvas_h, base_w, base_h) }
+    let reload_page: u32 = 0u32
+    let open_ext = false
+    let resvg = false
+    match a {
+        .ZoomIn => med.zoom = next_zoom(eff, true),
+        .ZoomOut => med.zoom = next_zoom(eff, false),
+        .ZoomFit => { med.zoom = 0.0; m.scroll_to(.EdY, 0.0); m.scroll_to(.EdX, 0.0) }
+        .Zoom100 => { med.zoom = 1.0; m.scroll_to(.EdY, 0.0); m.scroll_to(.EdX, 0.0) }
+        .PrevPage => if med.kind == .Pdf && med.page > 1u32 { med.page -= 1u32; reload_page = med.page },
+        .NextPage => if med.kind == .Pdf && med.page < med.pages { med.page += 1u32; reload_page = med.page },
+        .ToggleCode => if med.kind == .Svg {
+            med.show_code = !med.show_code
+            if !med.show_code { resvg = true }
+            m.focus_on(.Editor)
+        }
+        .OpenExternal => open_ext = true,
+    }
+    m.benches[b].tabs[t].media = .Some(move med)
+    if resvg { m.refresh_svg_preview(b, t) }
+    if reload_page > 0u32 {
+        m.benches[b].tabs[t].gen += 1u32
+        let gen = m.benches[b].tabs[t].gen
+        let rel = m.benches[b].tabs[t].path.clone()
+        m.job(.Load { tab: uid, gen }, .OpenMedia { rel, page: reload_page })
+    }
+    if open_ext {
+        let rel = m.benches[b].tabs[t].path.clone()
+        m.job(.OpenExternal, .OpenExternal { rel })
+    }
+    m.dirty = true
+}
+
+pub fn App.key_media(mut m: App, key: i32, mods: u32) -> bool {
+    let shift = (mods & 2u32) != 0u32
+    match key {
+        KEY_LEFT | KEY_PGUP => { m.media_act(.PrevPage); true }
+        KEY_RIGHT | KEY_PGDN => { m.media_act(.NextPage); true }
+        61i32 | 43i32 => { m.media_act(.ZoomIn); true } // '=' or '+'
+        45i32 => { m.media_act(.ZoomOut); true } // '-'
+        48i32 => { m.media_act(.ZoomFit); true } // '0'
+        49i32 => { if !shift { m.media_act(.Zoom100); true } else { false } } // '1'
+        _ => false,
+    }
+}
+
+fn fmt_bytes(n: u64) -> str {
+    if n < 1024u64 { return "${n} B" }
+    if n < 1_048_576u64 {
+        let kb = (n * 10u64 / 1024u64)
+        return "${kb / 10u64}.${kb % 10u64} KB"
+    }
+    let mb = (n * 10u64 / 1_048_576u64)
+    "${mb / 10u64}.${mb % 10u64} MB"
+}
+
+fn view_checkerboard(mut f: Frame, r: ui.Rect) {
+    let vis = overlap(f.clip_now(), r)
+    if vis.w <= 0.0 || vis.h <= 0.0 { return }
+    f.fill(vis.x, vis.y, vis.w, vis.h, rgb(0x1B1B1B))
+    let tile: f32 = 12.0
+    let row0 = std.f32.floor((vis.y - r.y) / tile).to_u32()
+    let col0 = std.f32.floor((vis.x - r.x) / tile).to_u32()
+    let y = r.y + row0.to_f32() * tile
+    let row = row0
+    while y < vis.y + vis.h {
+        let cy0 = std.f32.max(vis.y, y)
+        let cy1 = std.f32.min(vis.y + vis.h, y + tile)
+        let th = cy1 - cy0
+        if th > 0.0 {
+            let start_col = if ((row + col0) & 1u32) != 0u32 { col0 } else { col0 + 1u32 }
+            let x = r.x + start_col.to_f32() * tile
+            while x < vis.x + vis.w {
+                let cx0 = std.f32.max(vis.x, x)
+                let cx1 = std.f32.min(vis.x + vis.w, x + tile)
+                if cx1 > cx0 { f.fill(cx0, cy0, cx1 - cx0, th, rgb(0x272727)) }
+                x += tile * 2.0
+            }
+        }
+        y += tile
+        row += 1u32
+    }
+}
+
+fn media_pill(mut f: Frame, right: f32, y: f32, label: str, tip: str, act: Act, active: bool = false) -> f32 {
+    let i = ink(if active { INK } else { INK_2 }, 11.0)
+    let w = f.width(label, i) + 16.0
+    let r = ui.Rect.new(right - w, y, w, 22.0)
+    let hot = f.spot(r, act, tip)
+    let bg = if active { SELECTED } else if hot { HOVER } else { RAISED }
+    f.boxed(r, 4.0, rgb(bg), veil(if active { LINE_STRONG } else { LINE }))
+    let _ = f.text(r.x, r.y, w, 22.0, label, Ink { color: rgb(if hot || active { INK } else { INK_2 }), ..i.centered() })
+    w
+}
+
+pub fn view_media(m: App, mut f: Frame, r: ui.Rect) {
+    let (b, t) = m.find_tab(m.active_tab() ?? 0u32) ?? return
+    let .Some(med) = m.benches[b].tabs[t].media else { return }
+    // Toolbar
+    f.lift()
+    f.fill(r.x, r.y, r.w, MEDIA_BAR_H, rgb(RAIL))
+    f.fill(r.x, r.y + MEDIA_BAR_H - 1.0, r.w, 1.0, veil(LINE))
+
+    let canvas = ui.Rect.new(r.x, r.y + MEDIA_BAR_H, r.w, std.f32.max(0.0, r.h - MEDIA_BAR_H))
+    let base_w = if med.orig_w > 0u32 && med.kind == .Image { med.orig_w.to_f32() } else { med.w.to_f32() }
+    let base_h = if med.orig_h > 0u32 && med.kind == .Image { med.orig_h.to_f32() } else { med.h.to_f32() }
+    let eff = if med.zoom > 0.0 { med.zoom } else { fit_scale_for(canvas.w, canvas.h, base_w, base_h) }
+    let pct = std.f32.max(1.0, std.f32.floor(eff * 100.0 + 0.5)).to_u32()
+
+    // Left metadata badges
+    let lx = r.x + 12.0
+    let badge_i = ink(INK, 10.0, .Mono)
+    let bw = f.width(med.format, badge_i) + 12.0
+    f.boxed(ui.Rect.new(lx, r.y + 8.0, bw, 18.0), 4.0, rgb(RAISED), veil(LINE_STRONG))
+    let _ = f.text(lx, r.y + 8.0, bw, 18.0, med.format, badge_i.centered())
+    lx += bw + 10.0
+    let meta = if med.orig_w > 0u32 && med.orig_h > 0u32 {
+        "${med.orig_w} × ${med.orig_h}  ·  ${fmt_bytes(med.file_bytes)}"
+    } else if med.kind == .Pdf {
+        "${med.pages} ${if med.pages == 1u32 { "page" } else { "pages" }}  ·  ${fmt_bytes(med.file_bytes)}"
+    } else {
+        fmt_bytes(med.file_bytes)
+    }
+    lx += f.text(lx, r.y, 260.0, MEDIA_BAR_H - 1.0, meta, ink(MUTED, 11.0, .Mono)) + 14.0
+
+    if med.kind == .Pdf && med.pages > 1u32 {
+        let p_prev = ui.Rect.new(lx, r.y + 6.0, 24.0, 22.0)
+        let hp = f.spot(p_prev, .Media(.PrevPage), "Previous Page (Left)")
+        f.boxed(p_prev, 4.0, rgb(if hp { HOVER } else { RAISED }), veil(LINE))
+        let _ = f.text(p_prev.x, p_prev.y, 24.0, 22.0, "‹", ink(if med.page > 1u32 { INK } else { MUTED }, 13.0).centered())
+        lx += 28.0
+        let plab = "Page ${med.page} / ${med.pages}"
+        let pw = f.width(plab, ink(INK_2, 11.0, .Mono)) + 8.0
+        let _ = f.text(lx, r.y, pw, MEDIA_BAR_H - 1.0, plab, ink(INK_2, 11.0, .Mono).centered())
+        lx += pw + 4.0
+        let p_next = ui.Rect.new(lx, r.y + 6.0, 24.0, 22.0)
+        let hn = f.spot(p_next, .Media(.NextPage), "Next Page (Right)")
+        f.boxed(p_next, 4.0, rgb(if hn { HOVER } else { RAISED }), veil(LINE))
+        let _ = f.text(p_next.x, p_next.y, 24.0, 22.0, "›", ink(if med.page < med.pages { INK } else { MUTED }, 13.0).centered())
+    }
+
+    // Right controls
+    let rx = r.x + r.w - 10.0
+    rx -= media_pill(mut f, rx, r.y + 6.0, "Open", "Open in default system app", .Media(.OpenExternal)) + 6.0
+    if med.kind == .Svg {
+        rx -= media_pill(mut f, rx, r.y + 6.0, "Code", "Edit SVG source code", .Media(.ToggleCode), false) + 6.0
+    }
+    if !med.tex_id.is_none() && med.w > 0u32 && med.h > 0u32 {
+        rx -= media_pill(mut f, rx, r.y + 6.0, "+", "Zoom In (+)", .Media(.ZoomIn)) + 4.0
+        let zlab = "${pct}%"
+        let zw = f.width(zlab, ink(INK_2, 11.0, .Mono)) + 10.0
+        rx -= zw
+        let _ = f.text(rx, r.y, zw, MEDIA_BAR_H - 1.0, zlab, ink(INK_2, 11.0, .Mono).centered())
+        rx -= 4.0
+        rx -= media_pill(mut f, rx, r.y + 6.0, "−", "Zoom Out (-)", .Media(.ZoomOut)) + 6.0
+        rx -= media_pill(mut f, rx, r.y + 6.0, "100%", "Actual Size (1)", .Media(.Zoom100), med.zoom > 0.99 && med.zoom < 1.01) + 4.0
+        let _ = media_pill(mut f, rx, r.y + 6.0, "Fit", "Fit to Window (0)", .Media(.ZoomFit), med.zoom == 0.0)
+    }
+
+    // Canvas backdrop
+    f.fill(canvas.x, canvas.y, canvas.w, canvas.h, rgb(0x111111))
+    if med.tex_id.is_none() || med.w == 0u32 || med.h == 0u32 {
+        let cw = std.f32.min(520.0, canvas.w - 48.0)
+        let ch: f32 = if med.text_preview.is_empty() { 150.0 } else { 270.0 }
+        let card = ui.Rect.new(snap(canvas.x + (canvas.w - cw) / 2.0), snap(canvas.y + std.f32.max(24.0, (canvas.h - ch) / 2.0)), cw, ch)
+        f.boxed(card, 8.0, rgb(RAIL), veil(LINE_STRONG))
+        let cy = card.y + 20.0
+        let _ = f.text(card.x + 20.0, cy, cw - 40.0, 22.0, base_name(m.benches[b].tabs[t].path), ink(INK, 14.0, .Semi))
+        cy += 26.0
+        let _ = f.text(card.x + 20.0, cy, cw - 40.0, 18.0, "${med.format} · ${meta}", ink(MUTED, 11.5, .Mono))
+        cy += 24.0
+        let msg = if med.note.is_empty() { "Preview not available for this file." } else { med.note }
+        let _ = f.text(card.x + 20.0, cy, cw - 40.0, 20.0, msg, ink(INK_2, 12.0))
+        cy += 28.0
+        if !med.text_preview.is_empty() {
+            let box = ui.Rect.new(card.x + 20.0, cy, cw - 40.0, 108.0)
+            f.boxed(box, 5.0, rgb(CANVAS), veil(LINE))
+            f.clip(box)
+            let p = med.text_preview
+            let at = 0u64
+            let ly = box.y + 8.0
+            for _ in 0u32..5u32 {
+                if at >= p.len() { break }
+                let end = std.num.min(p.len(), at + 66u64)
+                while end < p.len() && (p.byte(end) & 0xC0u8) == 0x80u8 { end += 1u64 }
+                let _ = f.text(box.x + 10.0, ly, box.w - 20.0, 18.0, p[at..end], ink(INK_2, 11.0, .Mono))
+                ly += 18.0
+                at = end
+            }
+            f.unclip()
+            cy += 118.0
+        }
+        let btn = ui.Rect.new(card.x + 20.0, cy, 160.0, 28.0)
+        let hb = f.spot(btn, .Media(.OpenExternal), "Open in default system app")
+        f.boxed(btn, 5.0, rgb(if hb { ACCENT } else { RAISED }), veil(LINE_STRONG))
+        let _ = f.text(btn.x, btn.y, btn.w, btn.h, "Open in System App", ink(INK, 12.0).centered())
+        return
+    }
+
+    let disp_w = snap(std.f32.max(1.0, base_w * eff))
+    let disp_h = snap(std.f32.max(1.0, base_h * eff))
+    let content_w = disp_w + 40.0
+    let content_h = disp_h + 40.0
+    let off_y = f.scroll(canvas, .EdY, m.scroll[ScrollId.EdY.ix()], content_h)
+    let max_x = std.f32.max(0.0, content_w - canvas.w)
+    let off_x = std.f32.min(m.scroll[ScrollId.EdX.ix()], max_x)
+    if max_x > 0.0 { f.wheels.push(Wheel { r: canvas, id: .EdX, max: max_x, page: canvas.w }) }
+
+    let ix = if disp_w + 40.0 <= canvas.w { snap(canvas.x + (canvas.w - disp_w) / 2.0) } else { snap(canvas.x + 20.0 - off_x) }
+    let iy = if disp_h + 40.0 <= canvas.h { snap(canvas.y + (canvas.h - disp_h) / 2.0) } else { snap(canvas.y + 20.0 - off_y) }
+    let pic_r = ui.Rect.new(ix, iy, disp_w, disp_h)
+
+    if med.kind == .Pdf {
+        shadow(mut f, pic_r, 8.0)
+        f.fill(pic_r.x, pic_r.y, pic_r.w, pic_r.h, rgb(0xFFFFFF))
+    } else {
+        view_checkerboard(mut f, pic_r)
+    }
+    f.pic(pic_r, med.tex_id)
+    f.lift()
+    f.boxed(pic_r, 0.0, rgb(0x000000, 0.0), veil(0.16))
+    f.unclip()
+}

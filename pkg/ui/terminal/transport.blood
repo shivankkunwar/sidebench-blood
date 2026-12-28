@@ -149,6 +149,7 @@ pub fn LocalSession.spawn_with_env(
     extra_env: [(str, str)],
     raw_win_args: Option<str> = .None,
     move unset_env: Vec<str> = [],
+    pixels: Option<vt.PixelSize> = .None,
 ) -> LocalSession needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let overlay: Vec<(str, str)> = [
         ("TERM", "xterm-256color"),
@@ -160,7 +161,7 @@ pub fn LocalSession.spawn_with_env(
     let options: pty.SpawnOptions = pty.SpawnOptions {
         cwd: cwd.clone(),
         env: .Overlay { set: move overlay, unset: move unset_env },
-        size: tr_win_size(size, .None),
+        size: tr_win_size(size, pixels),
         raw_win_args: raw_win_args.clone(),
     }
     let handle: pty.Pty = pty.Pty.spawn(program, args, options)?

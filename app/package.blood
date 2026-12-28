@@ -1,7 +1,7 @@
 /// Sidebench: split terminals for CLI agents plus a git review workbench, native on `pkg/ui`.
 Package {
     name: "sidebench"
-    version: "0.2.1"
+    version: "0.2.2"
     src: "."
     entry: "sidebench.main"
     deps: [
@@ -16,8 +16,9 @@ Package {
     ]
     // `blood_ui_post_event` lets the terminal thread wake the window loop.
     ffi: Ffi {
-        symbols: ["blood_ui_post_event", "sidebench_hidden_console"]
-        common: Link { c_sources: ["native/console.c"], c_flags: ["-std=c23"] }
+        symbols: ["blood_ui_post_event", "sidebench_hidden_console", "sidebench_pdf_pages_mac", "sidebench_pdf_render_mac", "sidebench_image_decode_mac"]
+        common: Link { c_sources: ["native/console.c", "native/media_mac.c"], c_flags: ["-std=c23"] }
+        macos: Link { frameworks: ["CoreGraphics", "ImageIO", "CoreFoundation"] }
     }
     windows: Windows { icon: "native/icon.ico", product: "Sidebench", description: "Sidebench" }
     batches: [

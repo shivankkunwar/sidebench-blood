@@ -9,6 +9,12 @@ priv shareable extern service HostPost {
     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
     /// Once, on Windows: a console without a window, so `git` does not open one each time.
     fn hidden_console() -> u64 = "sidebench_hidden_console"
+    /// macOS CoreGraphics PDF page count (returns 0 on non-macOS).
+    fn pdf_pages_mac(path: [u8]) -> i32 = "sidebench_pdf_pages_mac"
+    /// macOS CoreGraphics PDF page render to RGBA8.
+    fn pdf_render_mac(path: [u8], page: i32, max_dim: i32, mut out_wh: [u32], mut out_rgba: [u8]) -> i64 = "sidebench_pdf_render_mac"
+    /// macOS ImageIO fallback decoder (HEIC/AVIF/TIFF/ICNS/PSD).
+    fn image_decode_mac(path: [u8], max_dim: i32, mut out_wh: [u32], mut out_rgba: [u8]) -> i64 = "sidebench_image_decode_mac"
 }
 
 // Distinct from `ui.app.FD_WAKE_EVENT_KIND` (`0x4001u32`).

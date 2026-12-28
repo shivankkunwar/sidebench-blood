@@ -151,3 +151,29 @@ test "Highlighter incremental invalidation and 100,000-line viewport performance
         vp += 1u32
     }
 }
+
+test "markdown and escapes handle multi-byte utf8 without panic" {
+    let md = Buffer.new("# Title — with h→arrow and h🔥emoji\nVisit https://example.com/docs — check \"h—dash\"!\n")
+    let hm = Highlighter.new("README.md")
+    let out: Vec<Span> = []
+    hm.line(md, 0u32, mut out)
+    assert out.len() > 0u64
+    hm.line(md, 1u32, mut out)
+    assert has_span_with(out, md.line(1u32), "https://example.com/docs", .Link)
+
+    // Escaped multi-byte UTF-8 inside JS string literal must never split a character.
+    let js = Buffer.new("const s = \"\\é\\xé\\ué\";\n")
+    let hj = Highlighter.new("esc.js")
+    hj.line(js, 0u32, mut out)
+    assert out.len() > 0u64
+    for sp in out {
+        let ln = js.line(0u32)
+        let _ = ln[sp.start.to_u64()..sp.end.to_u64()]
+    }
+
+    // Word completions with non-ASCII words must never slice mid-character.
+    let cbuf = Buffer.new("中文 word\nalpha\na")
+    cbuf.set_sel(Sel { anchor: Pos { line: 2u32, col: 1u32 }, head: Pos { line: 2u32, col: 1u32 } })
+    let comps = word_completions(cbuf, "a.ts", 20u64)
+    assert comps.contains("alpha")
+}

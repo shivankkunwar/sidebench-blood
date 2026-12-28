@@ -84,6 +84,7 @@ fn App.start_shell(mut m: App, ix: u64) {
     m.terms[ix].exited = false
     m.terms[ix].got_byte = false
     m.terms[ix].told = m.terms[ix].st.term.size()
+    m.terms[ix].told_px = m.terms[ix].st.term.pixel_size()
     m.out.push(.Spawn { id: m.terms[ix].id })
 }
 
@@ -110,8 +111,8 @@ fn App.term_acts(mut m: App, ix: u64, move acts: Vec<ui.terminal.PaneAction>) {
                 if !m.terms[ix].exited { m.out.push(.Send { run: m.terms[ix].run, bytes: move bytes }) }
                 else if has_byte(bytes.view_of(), 13u8) { m.start_shell(ix) }
             }
-            .ResizePty { size, .. } => {
-                if size == m.terms[ix].told { m.terms[ix].tell_at = 0u64 }
+            .ResizePty { size, pixels } => {
+                if size == m.terms[ix].told && pixels == m.terms[ix].told_px { m.terms[ix].tell_at = 0u64 }
                 else { m.terms[ix].tell_at = if m.drag is .None { m.now } else { m.now + 120u64 * NS_MS } }
             }
             .CopyText(s) => m.out.push(.Clip(move s)),
@@ -360,6 +361,7 @@ pub fn App.on_done(mut m: App, sid: u32, tag: Tag, cwd: str, move done: core.Don
             m.refresh(sid, true, true)
             if !is_dir { m.open_tab(path, .File, true, 0u32) }
         }
+        .OpenExternal => { if done is .Failed(why) { m.say(why) } }
         _ => {}
     }
 }
@@ -399,13 +401,37 @@ pub fn App.tick(mut m: App, now: u64) {
     m.search_tick()
 }
 
+/// Clear the focused terminal's scrollback and screen (Cmd+K).
+pub fn App.clear_term(mut m: App) {
+    let .Term(id) = m.focus else { return }
+    let ix = m.term_ix(id) ?? return
+    if m.terms[ix].st.term.is_alt_screen() {
+        if !m.terms[ix].exited {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(12u8)
+            m.out.push(.Send { run: m.terms[ix].run, bytes: move b })
+        }
+        return
+    }
+    let cur = m.terms[ix].st.term.cursor()
+    let col1 = cur.col + 1u64
+    let seq = if cur.row > 0u64 { "\x1b[${cur.row}S\x1b[1;${col1}H\x1b[0J" } else { "\x1b[0J" }
+    let acts = Vec.new<ui.terminal.PaneAction>()
+    m.terms[ix].st.feed(std.bytes.of_str(seq).view_of(), m.now, mut acts)
+    m.terms[ix].st.clear_scrollback()
+    m.term_acts(ix, move acts)
+    m.dirty = true
+}
+
 /// Tell the shell about its new grid.
 fn App.tell_size(mut m: App, i: u64) {
     m.terms[i].tell_at = 0u64
     let size = m.terms[i].st.term.size()
-    if size == m.terms[i].told || m.terms[i].run == 0u64 || m.terms[i].exited { return }
+    let pixels = m.terms[i].st.term.pixel_size()
+    if (size == m.terms[i].told && pixels == m.terms[i].told_px) || m.terms[i].run == 0u64 || m.terms[i].exited { return }
     m.terms[i].told = size
-    m.out.push(.Resize { run: m.terms[i].run, size })
+    m.terms[i].told_px = pixels
+    m.out.push(.Resize { run: m.terms[i].run, size, pixels })
     m.out.push(.Metric("pty_resize\",\"sessionId\":${m.terms[i].id},\"cols\":${size.cols},\"rows\":${size.rows}"))
 }
 

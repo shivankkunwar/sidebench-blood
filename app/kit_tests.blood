@@ -82,3 +82,57 @@ test "option and arrow move the line on a Mac too" {
         assert e.right.equals("two\none\n")
     }
 }
+
+test "cmd+k clears primary screen locally and sends ctrl+l on alt screen" {
+    let d = desk_on("/tmp/a")
+    d.app.mac = true
+    assert shortcut(107i32, 1u32, true, false, true) == .Some(.ClearTerm)
+    assert shortcut(107i32, 1u32, true, true, false) == .None
+    // Feed lines into primary screen, then Cmd+K: scrollback clears and prompt stays on row 0 without sending ^L.
+    let acts = Vec.new<ui.terminal.PaneAction>()
+    d.app.terms[0u64].st.feed(std.bytes.of_str("line1\r\nline2\r\nprompt$ ").view_of(), 0u64, mut acts)
+    d.app.out.clear()
+    d.app.clear_term()
+    assert d.app.terms[0u64].st.term.cursor().row == 0u64
+    let sent_primary = false
+    for o in d.app.out { if o is .Send { .. } { sent_primary = true } }
+    assert !sent_primary
+    // On alt screen, Cmd+K forwards Ctrl+L (0x0c) to the fullscreen TUI.
+    d.app.terms[0u64].st.feed(std.bytes.of_str("\x1b[?1049h").view_of(), 0u64, mut acts)
+    assert d.app.terms[0u64].st.term.is_alt_screen()
+    d.app.out.clear()
+    d.app.clear_term()
+    let sent_alt = false
+    for o in d.app.out { if o is .Send { bytes, .. } { if bytes.len() == 1u64 && bytes.view_of()[0u64] == 12u8 { sent_alt = true } } }
+    assert sent_alt
+}
+
+test "shift release and window blur clear tracked_mods on unfocused panes" {
+    let d = desk_on("/tmp/a")
+    d.app.mac = true
+    d.on_host(event(ui.engine.EV_MODS, 2u32, 0i32, 0i32), "")
+    assert d.app.terms[0u64].keys.tracked_mods == 2u32
+    // Split creates a second pane and moves focus to it while Shift is held.
+    let p0 = d.app.terms[0u64].id
+    d.app.apply(.SplitPane { id: p0, axis: .Row })
+    assert d.app.terms.len() == 2u64
+    // Release Shift while pane 2 is focused -> pane 1 must also clear Shift!
+    d.on_host(event(ui.engine.EV_MODS, 0u32, 0i32, 0i32), "")
+    assert d.app.terms[0u64].keys.tracked_mods == 0u32
+    assert d.app.terms[1u64].keys.tracked_mods == 0u32
+    // Window blur also clears Shift on all panes.
+    d.on_host(event(ui.engine.EV_MODS, 2u32, 0i32, 0i32), "")
+    d.on_host(event(ui.engine.EV_BLUR, 0u32, 0i32, 0i32), "")
+    assert d.app.terms[0u64].keys.tracked_mods == 0u32
+    assert d.app.terms[1u64].keys.tracked_mods == 0u32
+}
+
+test "csi 16 t reports cell pixel size" {
+    let d = desk_on("/tmp/a")
+    d.app.terms[0u64].st.term.resize_with_pixels(vt.GridSize.new(24u64, 80u64), .Some(vt.PixelSize.new(1280u32, 768u32)))
+    let acts = Vec.new<ui.terminal.PaneAction>()
+    d.app.terms[0u64].st.feed(std.bytes.of_str("\x1b[16t").view_of(), 0u64, mut acts)
+    let got = ""
+    for a in move acts { if a is .SendBytes(b) { got = std.text.from_utf8_lossy(b) } }
+    assert got == "\x1b[6;32;16t"
+}

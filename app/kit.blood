@@ -68,7 +68,7 @@ pub fn Ink.centered(i: Ink) -> Ink { Ink { align: .Center, ..i } }
 pub fn Ink.right(i: Ink) -> Ink { Ink { align: .Right, ..i } }
 
 /// A run of marks under one clip rectangle. Text draws above rectangles inside a layer.
-@derive(Copy) pub struct Layer { clip: ui.Rect, r0: u64, r1: u64, m0: u64, m1: u64, c0: u64, c1: u64, pane: u32 = 0u32 }
+@derive(Copy) pub struct Layer { clip: ui.Rect, r0: u64, r1: u64, m0: u64, m1: u64, c0: u64, c1: u64, pane: u32 = 0u32, pic_id: ui.ImageId = ui.ImageId.none(), pic_rect: ui.Rect = ui.Rect.zero() }
 /// A line or cubic curve. Curves draw above the text of their layer.
 @derive(Copy) pub struct Curve { p: [f32; 8], w: f32, color: ui.Color }
 @derive(Copy) pub struct Mark { at: ui.Rect, ink: Ink, off: u64, len: u64 }
@@ -139,6 +139,17 @@ fn Frame.open_layer(mut f: Frame) {
 /// Give a rectangle to terminal `id`: the terminal draws itself there.
 pub fn Frame.pane(mut f: Frame, r: ui.Rect, id: u32) {
     let k = Layer { clip: r, r0: 0u64, r1: 0u64, m0: 0u64, m1: 0u64, c0: 0u64, c1: 0u64, pane: id }
+    f.layers.push(k)
+    f.fresh = true
+}
+
+/// Draw an uploaded GPU image texture at `r`, clipped to the active clip rectangle.
+pub fn Frame.pic(mut f: Frame, r: ui.Rect, id: ui.ImageId) {
+    if id.is_none() || r.w <= 0.0 || r.h <= 0.0 { return }
+    let c = f.clip_now()
+    let seen = overlap(c, r)
+    if seen.w <= 0.0 || seen.h <= 0.0 { return }
+    let k = Layer { clip: c, r0: 0u64, r1: 0u64, m0: 0u64, m1: 0u64, c0: 0u64, c1: 0u64, pane: 0u32, pic_id: id, pic_rect: r }
     f.layers.push(k)
     f.fresh = true
 }
@@ -321,6 +332,15 @@ pub fn show(d: Desk, mut v: ui.View<u64>) {
                 v.stack("layer", ui.Box { w: .Fixed { pt: l.clip.w }, h: .Fixed { pt: l.clip.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                     if l.pane != 0u32 {
                         if d.app.term_ix(l.pane) is .Some(ti) { ui.terminal.view_pane(d.app.terms[ti].st, mut v) }
+                    } else if !l.pic_id.is_none() {
+                        v.col("pic", ui.Box {
+                            w: .Fixed { pt: l.pic_rect.x + l.pic_rect.w - l.clip.x },
+                            h: .Fixed { pt: l.pic_rect.y + l.pic_rect.h - l.clip.y },
+                            align: .End,
+                            justify: .End,
+                        }) { mut v =>
+                            v.image("img", ui.Size { w: l.pic_rect.w, h: l.pic_rect.h }, l.pic_id)
+                        }
                     } else {
                         for i in l.r0..l.r1 {
                             let r = f.rects[i]

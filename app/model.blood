@@ -44,6 +44,7 @@ pub fn ScrollId.ix(s: ScrollId) -> u64 {
     Tab(u32),
     CloseTab(u32),
     Ed(EdAct),
+    Media(MediaAct),
     Tree(TreeAct),
     Search(SearchAct),
     Scm(ScmAct),
@@ -121,12 +122,13 @@ pub fn Repo.new(id: u32) -> Repo {
     /// A git command the user asked for: say `note`, then refresh.
     Git { note: str, clear_commit: bool },
     Create { path: str, is_dir: bool },
+    OpenExternal,
 }
 
 pub enum Out {
     Spawn { id: u32 },
     Send { run: u64, bytes: std.bytes.Bytes },
-    Resize { run: u64, size: vt.GridSize },
+    Resize { run: u64, size: vt.GridSize, pixels: Option<vt.PixelSize> },
     Kill { run: u64 },
     Job { space: u32, tag: Tag, cwd: str, job: core.Job },
     Url(str),
@@ -183,6 +185,7 @@ pub struct App {
     git_busy: bool
     benches: Vec<Bench>
     next_tab: u32
+    media_seq: u64
     ed_view: EdView
     tree: Tree
     search: Search
@@ -205,7 +208,7 @@ pub fn App.new(move lay: core.Layout, move prefs: core.Prefs, font: TermFont) ->
         repos: Vec.new<Repo>(), rail_open: false, drawer: false, pin_for: 0u32, toast: "", toast_until: 0u64, drag: .None,
         port_at: 0u64, port_busy: false, dirty: true, quit: false, blink: true, blink_at: 0u64, touched: 0u64, first_paint_ms: 0.0,
         out: Vec.new<Out>(), fields: move fields, scroll: move scroll, bars: Vec.new<Bar>(), slots: Vec.new<Slot>(),
-        view: .Explorer, side: true, git_busy: false, benches: Vec.new<Bench>(), next_tab: 1u32, ed_view: EdView.new(),
+        view: .Explorer, side: true, git_busy: false, benches: Vec.new<Bench>(), next_tab: 1u32, media_seq: 0u64, ed_view: EdView.new(),
         tree: Tree.new(), search: Search.new(), scm: Scm.new(), graph: Graph.new(), quick: Quick.new(), top: .None,
     }
     m.ed_view.inline = m.prefs.get("sb.diff.inline", 0.0, 0.0, 1.0) > 0.5

@@ -400,9 +400,28 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
     let vis_count = std.f32.ceil(list_r.h / G_ROW_H).to_u64() + 2u64
     let last = std.num.min(total_rows, first + vis_count)
 
+    let vis_max_lane = 0u32
+    if show_working && first == 0u64 { vis_max_lane = std.num.max(vis_max_lane, m.graph.head_lane) }
+    for vr in first..last {
+        if show_working && vr == 0u64 { continue }
+        let item = m.graph.rows[vr - extra]
+        let c = commits[item.commit_ix.to_u64()]
+        vis_max_lane = std.num.max(vis_max_lane, c.lane)
+        for pl in c.pass_lanes { vis_max_lane = std.num.max(vis_max_lane, pl) }
+        if item.kind == .Commit {
+            for il in c.incoming_lanes { vis_max_lane = std.num.max(vis_max_lane, il) }
+            if !item.flag { for pl in c.parent_lanes { vis_max_lane = std.num.max(vis_max_lane, pl) } }
+        } else if item.kind == .File && item.flag {
+            for pl in c.parent_lanes { vis_max_lane = std.num.max(vis_max_lane, pl) }
+        } else if item.kind == .Note && !c.parent_lanes.is_empty() {
+            vis_max_lane = std.num.max(vis_max_lane, c.parent_lanes[0u64])
+        }
+    }
     let svg_x = list_r.x + 6.0
-    let svg_w = std.f32.max(28.0, LANE_PAD * 2.0 + m.graph.max_lane.to_f32() * LANE_STEP)
+    let max_svg_w = std.f32.max(28.0, std.f32.min(110.0, list_r.w * 0.35))
+    let svg_w = std.f32.min(max_svg_w, std.f32.max(28.0, LANE_PAD * 2.0 + vis_max_lane.to_f32() * LANE_STEP))
     let text_x = svg_x + svg_w + 4.0
+    let lane_clip_r = ui.Rect.new(list_r.x, list_r.y, std.f32.max(0.0, text_x - list_r.x - 2.0), list_r.h)
     let branches = m.repos[rix].branches
 
     // Pass 1: row backgrounds, spots, text, ref badges, and lane lines/curves.
@@ -410,7 +429,9 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
         let ry = list_r.y + vr.to_f32() * G_ROW_H - off
         if show_working && vr == 0u64 {
             let hx = lane_x(svg_x, m.graph.head_lane)
+            f.clip(lane_clip_r)
             if total_rows > 1u64 { draw_dashed_v(mut f, hx, ry + G_MID + 4.0, ry + G_ROW_H, rgb(0xE2C08D)) }
+            f.unclip()
             let pw = draw_count_pill(mut f, list_r.x + list_r.w - 8.0, ry, dirty_count)
             let _ = f.text(text_x, ry, std.f32.max(0.0, list_r.x + list_r.w - 14.0 - pw - text_x), G_ROW_H, "Working Changes", Ink { color: rgb(0xE2C08D), size: 13.0, italic: true })
             continue
@@ -427,6 +448,7 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
                 else if f.over(rr) { f.fill(rr.x, rr.y, rr.w, rr.h, rgb(0x2A2D2E)) }
 
                 // Lane lines & curves
+                f.clip(lane_clip_r)
                 for pl in c.pass_lanes {
                     let px = lane_x(svg_x, pl)
                     f.line(px, ry, px, ry + G_ROW_H, 1.5, rgb(lane_hex(pl)))
@@ -447,6 +469,7 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
                         draw_bottom_curve(mut f, svg_x, ry, c.lane, pl)
                     }
                 }
+                f.unclip()
 
                 // Right-aligned ref pills (up to 2, matching GitGraph.vue)
                 let rx = list_r.x + list_r.w - 8.0
@@ -508,6 +531,7 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
                     if selected { f.fill(rr.x, rr.y, rr.w, rr.h, rgb(0x37373D)) }
                     else if hover_row { f.fill(rr.x, rr.y, rr.w, rr.h, rgb(0x2A2D2E)) }
 
+                    f.clip(lane_clip_r)
                     for pl in c.pass_lanes {
                         let px = lane_x(svg_x, pl)
                         f.line(px, ry, px, ry + G_ROW_H, 1.5, rgb(lane_hex(pl)))
@@ -522,6 +546,7 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
                             draw_through_curve(mut f, svg_x, ry, c.lane, pl)
                         }
                     }
+                    f.unclip()
 
                     let fcol = graph_status_color(file.status)
                     f.icon(text_x + 4.0, ry, 16.0, G_ROW_H, IC_FILE, 14.0, rgb(file_accent(file.path)))
@@ -553,6 +578,7 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
                 }
             }
             .Note => {
+                f.clip(lane_clip_r)
                 for pl in c.pass_lanes {
                     let px = lane_x(svg_x, pl)
                     f.line(px, ry, px, ry + G_ROW_H, 1.5, rgb(lane_hex(pl)))
@@ -561,6 +587,7 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
                     let pl = c.parent_lanes[0u64]
                     f.line(lane_x(svg_x, c.lane), ry, lane_x(svg_x, pl), ry + G_ROW_H, 1.5, rgb(lane_hex(pl)))
                 }
+                f.unclip()
                 let txt = if item.sub_ix == 0u32 { "Loading…" } else { "No file changes" }
                 let _ = f.text(text_x + 4.0, ry, std.f32.max(0.0, list_r.x + list_r.w - 8.0 - text_x - 4.0), G_ROW_H, txt, Ink { color: rgb(0xCCCCCC, 0.7), size: 12.0 })
             }
@@ -569,6 +596,7 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
 
     // Pass 2: lift once so commit dots render crisply on top of curves.
     f.lift()
+    f.clip(lane_clip_r)
     for vr in first..last {
         let ry = list_r.y + vr.to_f32() * G_ROW_H - off
         if show_working && vr == 0u64 {
@@ -593,6 +621,7 @@ pub fn view_graph(m: App, mut f: Frame, r: ui.Rect) {
             f.dot(cx, ry + G_MID, 7.6, col)
         }
     }
+    f.unclip()
 
     f.unclip()
 }

@@ -10,6 +10,8 @@ pub enum Job {
     Branches,
     Blob { rev_spec: str },
     Open { rel: str },
+    OpenMedia { rel: str, page: u32 },
+    OpenExternal { rel: str },
     Save { rel: str, text: str, expected_hash: Option<str>, crlf: bool, has_bom: bool, format: bool },
     Create { rel: str, is_dir: bool },
     SetIndex { rel: str, content: str },
@@ -36,6 +38,7 @@ pub enum Done {
     Branches(Vec<BranchInfo>),
     Blob(Option<str>),
     Opened(Doc),
+    OpenedMedia(MediaAsset),
     Saved(SaveOutcome),
     Did(str),
     Pair { left: Option<str>, right: Option<str>, doc: Option<Doc> },
@@ -79,6 +82,8 @@ priv fn run_job_inner(cwd: str, move job: Job) -> Done needs { std.sys.Fs, std.s
         .Branches => .Branches(branches(cwd)?),
         .Blob { rev_spec } => .Blob(read_blob(cwd, rev_spec)?),
         .Open { rel } => .Opened(open_doc(cwd, rel)?),
+        .OpenMedia { rel, page } => .OpenedMedia(open_media(cwd, rel, page)?),
+        .OpenExternal { rel } => { open_external(cwd, rel)?; .Did("") },
         .Save { rel, text, expected_hash, crlf, has_bom, format } => {
             .Saved(save_doc(cwd, rel, text, expected_hash, crlf, has_bom, format)?)
         },

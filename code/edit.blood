@@ -1555,8 +1555,19 @@ pub fn typed_word(b: Buffer) -> str {
 }
 
 priv fn starts_with_ignore_ascii_case(word: str, prefix: str) -> bool {
-    if word.len() < prefix.len() { return false }
-    std.text.eq_ignore_ascii_case(word[0u64..prefix.len()], prefix)
+    let wb: [u8] = word
+    let pb: [u8] = prefix
+    if wb.len < pb.len { return false }
+    let i: u64 = 0u64
+    while i < pb.len {
+        let a: u8 = wb[i]
+        let b: u8 = pb[i]
+        let la: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb { return false }
+        i += 1u64
+    }
+    true
 }
 
 priv struct CompCand {

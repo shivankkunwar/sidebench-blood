@@ -16,6 +16,7 @@ pub struct Term {
     seen: bool
     /// The size the shell knows, and when to tell it about a new one.
     told: vt.GridSize
+    told_px: Option<vt.PixelSize>
     tell_at: u64
     got_byte: bool
 }
@@ -61,8 +62,9 @@ pub fn Term.new(id: u32, cwd: str, font: TermFont) -> Term {
     st.italic_face = font.italic
     st.bold_italic_face = font.bold_italic
     st.cursor_blink_enabled = true
+    let px = st.term.pixel_size()
     Term {
         id, run: 0u64, st: move st, cwd: cwd.clone(), exited: false, watch: Watch.new(), keys: ui.terminal.InputTracker.new(),
-        r: ui.Rect.new(0.0, 0.0, 0.0, 0.0), seen: false, told: size, tell_at: 0u64, got_byte: false,
+        r: ui.Rect.new(0.0, 0.0, 0.0, 0.0), seen: false, told: size, told_px: px, tell_at: 0u64, got_byte: false,
     }
 }

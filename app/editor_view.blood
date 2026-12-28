@@ -65,14 +65,14 @@ fn view_pane(m: App, mut f: Frame, e: Ed, g: Geo, pane: u8) {
         }
         let red = v.left
         let on = !v.left == (pane == 0u8) && v.line == caret_line && mine
-        if v.changed { f.fill(code_r.x, y, code_r.w, v.h, if red { rgb(0xF85149, 0.15) } else { rgb(0x2EA043, 0.12) }) }
+        if v.changed { f.fill(code_r.x, y, code_r.w, v.h, rgb(if red { 0x3D181A } else { 0x1E331F })) }
         if on { f.fill(p.x, y, p.w, v.h, veil(0.04)) }
-        if v.changed { f.fill(p.x, y, bar, v.h, rgb(if red { 0xF85149 } else { 0x2EA043 })) }
+        if v.changed { f.fill(p.x, y, bar, v.h, rgb(if red { 0xF85149 } else { 0x3FB950 })) }
         if !v.head { continue }
         if !(v.left && pane == 0u8) {
             let _ = f.text(p.x + bar, y, num_w - 3.0, v.h, "${v.line + 1u32}", ink(if on { 0xE1E4E8 } else { 0x6E7681 }, CODE_SIZE, .Mono).right())
         }
-        if v.changed { let _ = f.text(code_r.x - 13.0, y, 12.0, v.h, if red { "−" } else { "+" }, ink(if red { 0xF85149 } else { 0x2EA043 }, CODE_SIZE, .Mono).centered()) }
+        if v.changed { let _ = f.text(code_r.x - 13.0, y, 12.0, v.h, if red { "−" } else { "+" }, ink(if red { 0xF85149 } else { 0x3FB950 }, CODE_SIZE, .Mono).centered()) }
         if v.fold != 0u8 {
             let fr = ui.Rect.new(p.x + bar + num_w, y, 14.0, v.h)
             let hot = f.spot(fr, .Ed(.Fold(v.line)), if v.fold == 2u8 { "Unfold line" } else { "Fold line" }, .Pointer)
@@ -88,7 +88,7 @@ fn view_pane(m: App, mut f: Frame, e: Ed, g: Geo, pane: u8) {
         let last = i + 1u64 >= e.vis.len() || e.vis[i + 1u64].head || e.vis[i + 1u64].pane != pane
         if v.changed {
             for k in if v.left { e.marks_l.view_of() } else { e.marks_r.view_of() } {
-                if k.line == v.line { let (x, w) = band(s, v, k.start, k.end, x0, g.cell); if w > 0.0 { f.fill(x, y, w, v.h, if v.left { rgb(0xF85149, 0.22) } else { rgb(0x2EA043, 0.18) }) } }
+                if k.line == v.line { let (x, w) = band(s, v, k.start, k.end, x0, g.cell); if w > 0.0 { f.fill(x, y, w, v.h, rgb(if v.left { 0x6E2428 } else { 0x3A4818 })) } }
             }
         }
         if !v.left {
@@ -179,13 +179,41 @@ fn code_line(mut f: Frame, s: str, v: Vis, spans: [code.Span], x0: f32, y: f32, 
                 let x = col
                 if !wide {
                     if x < least - 1.0 { let skip = (least - x).to_u64(); from += skip; x += skip.to_f32() }
-                    if x + (to - from).to_f32() > most + 1.0 { to = std.num.min(to, from + (most + 1.0 - x).to_u64()) }
+                    if x + (to - from).to_f32() > most + 1.0 && most + 1.0 > x { to = std.num.min(to, from + (most + 1.0 - x).to_u64()) }
                 }
-                let face = if tone == .Comment { Face.MonoItalic } else if tone == .Heading { Face.MonoBold } else { Face.Mono }
-                let _ = f.text(x0 + x * cell, y, w * cell + 40.0, v.h, s[from..to], ink(code.tone_rgb(tone), CODE_SIZE, face))
+                if from < to {
+                    let face = if tone == .Comment { Face.MonoItalic } else if tone == .Heading { Face.MonoBold } else { Face.Mono }
+                    let _ = f.text(x0 + x * cell, y, w * cell + 40.0, v.h, s[from..to], ink(diff_tone_rgb(tone, v.changed, v.left), CODE_SIZE, face))
+                }
             }
             col += w
             i = j
+        }
+    }
+}
+
+/// Keep syntax colours readable against VS Code's green/red diff backgrounds.
+fn diff_tone_rgb(tone: code.Tone, changed: bool, red: bool) -> u32 {
+    if !changed { return code.tone_rgb(tone) }
+    if red {
+        match tone {
+            .Str => 0xF2C2A8u32,
+            .Regexp => 0xF8B0B0u32,
+            .Invalid => 0xFFA4A4u32,
+            .Meta => 0xB4BAC4u32,
+            _ => code.tone_rgb(tone),
+        }
+    } else {
+        match tone {
+            .Comment => 0xB2D8A3u32,
+            .Keyword => 0x7CC4FFu32,
+            .Control => 0xE2A6DFu32,
+            .Str => 0xF0BA9Eu32,
+            .Regexp => 0xF49A9Au32,
+            .Link => 0x7CC4FFu32,
+            .Meta => 0xB4BAC4u32,
+            .Invalid => 0xFF9E9Eu32,
+            _ => code.tone_rgb(tone),
         }
     }
 }
@@ -198,7 +226,7 @@ fn hatch(mut f: Frame, r: ui.Rect, pane: ui.Rect) {
     let step: f32 = 11.3
     // Lines start at multiples of the step from the pane's corner, so they stay put while scrolling sideways.
     let x = c.x - c.h - step
-    while x < c.x + c.w { f.line(x, c.y + c.h, x + c.h, c.y, 1.0, rgb(0xCCCCCC, 0.08)); x += step }
+    while x < c.x + c.w { f.line(x, c.y + c.h, x + c.h, c.y, 1.0, rgb(0x2E3136)); x += step }
     f.unclip()
 }
 
@@ -252,8 +280,8 @@ fn view_map(m: App, mut f: Frame, e: Ed, g: Geo, y: f32) {
             while j + 1u64 < e.rows.len() && e.rows[j + 1u64] is .Pair { changed: true, .. } && red && green { j += 1u64 }
             let top = r.y + e.tops[i] * k
             let h = std.f32.max(2.0, (e.tops[j + 1u64] - e.tops[i]) * k)
-            if red { f.fill(r.x, top, half, h, rgb(0xF85149, 0.85)) }
-            if green { f.fill(r.x + half, top, r.w - half, h, rgb(0x2EA043, 0.9)) }
+            if red { f.fill(r.x, top, half, h, rgb(0xF85149)) }
+            if green { f.fill(r.x + half, top, r.w - half, h, rgb(0x3FB950)) }
         }
     } else {
         let from = e.map_window(y, g)

@@ -834,6 +834,184 @@ def many_letters(w):
     w.run("until repo-alpha\nopen han.txt\nwait 1500\nshot\nwheel 900 500 800\nwait 1000\nshot more\nkey ctrl+home\nwait 800\nshot back", size="1600x1100")
 
 
+def make_test_png(width, height):
+    """Minimal valid RGBA PNG (gradient + solid center square) with stdlib zlib."""
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            in_box = 16 <= x < width - 16 and 16 <= y < height - 16
+            if in_box:
+                raw.extend((63, 185, 80, 255))
+            else:
+                raw.extend((0, 122, 204, 180))
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
+
+
+def make_test_pdf():
+    """Minimal valid 2-page PDF with visible text (renders natively on macOS CoreGraphics and poppler)."""
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >> endobj\n",
+        b"4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >> endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        b"6 0 obj << /Length 53 >> stream\nBT /F1 24 Tf 40 220 Td (Sidebench PDF Page 1) Tj ET\nendstream endobj\n",
+        b"7 0 obj << /Length 53 >> stream\nBT /F1 24 Tf 40 220 Td (Sidebench PDF Page 2) Tj ET\nendstream endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offs = []
+    for o in objs:
+        offs.append(len(out))
+        out.extend(o)
+    xref = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+    for off in offs:
+        out.extend(f"{off:010d} 00000 n \n".encode())
+    out.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(out)
+
+
+@scenario
+def markdown_and_utf8(w):
+    """Opening Markdown with multi-byte UTF-8 after 'h' and typing near CJK words never crashes."""
+    write(w.a, "notes.md", "# Release Notes — v0.2\n\nCheck path→done with h🔥emoji and https://example.com/docs\n\n中文 alpha\n")
+    w.run("until repo-alpha\nopen notes.md\nuntil Release Notes\nclick Release Notes\nkey end\ntype  a\nwait 300\nshot")
+
+
+@scenario
+def media_viewers(w):
+    """Images, SVGs (with Preview/Code toggle), and PDFs open cleanly in the Review room."""
+    pathlib.Path(w.a, "logo.png").write_bytes(make_test_png(128, 96))
+    write(w.a, "icon.svg", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120"><rect x="10" y="10" width="100" height="100" rx="16" fill="#1E331F" stroke="#3FB950" stroke-width="6"/><path d="M35 62 L54 80 L86 40" fill="none" stroke="#3FB950" stroke-width="10"/></svg>\n')
+    pathlib.Path(w.a, "spec.pdf").write_bytes(make_test_pdf())
+    png_shot = w.dir / "media-png.png"
+    pan_shot = w.dir / "media-pan.png"
+    svg_shot = w.dir / "media-svg.png"
+    w.run(f"""
+        until repo-alpha
+        open logo.png
+        until PNG
+        until 128
+        wait 400
+        shot {png_shot}
+        shot png
+        click Zoom In
+        click Zoom In
+        click Zoom In
+        click Zoom In
+        click Zoom In
+        click Zoom In
+        click Zoom In
+        wait 250
+        wheel 830 440 200
+        wait 250
+        shot {pan_shot}
+        shot png-panned
+        open icon.svg
+        until SVG
+        until Code
+        wait 400
+        shot {svg_shot}
+        shot svg-preview
+        click Code
+        until viewBox
+        until Preview
+        shot svg-code
+        click Preview
+        until Code
+        open spec.pdf
+        until PDF
+        until Page 1 / 2
+        wait 400
+        shot pdf
+    """)
+    if w.shots:
+        shutil.copy2(png_shot, w.shots / "media_viewers-png-check.png")
+    img = read_png_rgba(png_shot)
+    # Center of editor canvas should show our rendered green center box (not empty dark canvas).
+    cx, cy = 830, 440
+    px = pixel_at(img, cx, cy)
+    need(px[1] > px[0] + 40 and px[1] > 120, f"expected green PNG pixels at center ({cx},{cy}), got {px}")
+    # After zooming to 800% (1024x768) and scrolling down 400px, the top of the canvas (y=160) should be inside the green box (not the blue top border!).
+    pan = read_png_rgba(pan_shot)
+    ppx = pixel_at(pan, 830, 160)
+    need(ppx[1] > ppx[0] + 40 and ppx[1] > 120, f"expected panned zoomed PNG to show green interior at (830,160), got {ppx}")
+
+
+@scenario
+def cmd_k_and_pane_close(w):
+    """Cmd/Alt+W closes only the focused split pane (never the last one), and Cmd/Alt+K clears locally."""
+    out = w.run("""
+        until repo-alpha
+        key main+d
+        wait 400
+        until shell #3
+        key main+w
+        wait 300
+        key main+w
+        wait 300
+        dump
+        key main+k
+        wait 300
+        dump
+    """)
+    need("shell #2" in out and "shell #3" not in out, f"expected only shell #2 after close, got: {out}")
+
+
+@scenario
+def terminal_mouse_and_scroll(w):
+    """Fullscreen TUI receives CSI 16 t cell pixel size, SGR mouse clicks, and wheel events."""
+    if WINDOWS:
+        return
+    probe = w.dir / "tui_probe.py"
+    log_file = w.dir / "tui_events.txt"
+    probe.write_text(
+        "import os, sys, tty, termios, select, time\n"
+        f"log = open({str(log_file)!r}, 'w')\n"
+        "fd = sys.stdin.fileno()\n"
+        "old = termios.tcgetattr(fd)\n"
+        "tty.setraw(fd)\n"
+        "try:\n"
+        "    os.write(1, b'\\x1b[?1049h\\x1b[?1000h\\x1b[?1006h\\x1b[16tREADY_TUI\\r\\n')\n"
+        "    buf = b''\n"
+        "    t0 = time.time()\n"
+        "    while time.time() - t0 < 4.0:\n"
+        "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+        "        if r:\n"
+        "            c = os.read(fd, 4096)\n"
+        "            if not c: break\n"
+        "            buf += c\n"
+        "            if b'\\x1b[<64;' in buf or b'\\x1b[<65;' in buf:\n"
+        "                if b'\\x1b[<0;' in buf and b'\\x1b[6;' in buf: break\n"
+        "    log.write(repr(buf))\n"
+        "finally:\n"
+        "    os.write(1, b'\\x1b[?1006l\\x1b[?1000l\\x1b[?1049l')\n"
+        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+        "    log.close()\n",
+        encoding="utf-8",
+    )
+    w.run(f"""
+        until repo-alpha
+        wait 600
+        type python3 {probe}
+        key enter
+        wait 1200
+        at 500 300
+        wait 200
+        wheel 500 300 120
+        wait 800
+    """)
+    need(log_file.exists(), "tui_probe did not write log")
+    data = log_file.read_text(encoding="utf-8")
+    need("\\x1b[6;" in data, f"missing CSI 16 t cell pixel reply: {data}")
+    need("\\x1b[<0;" in data, f"missing SGR left-click mouse event: {data}")
+    need("\\x1b[<64;" in data or "\\x1b[<65;" in data, f"missing SGR wheel event: {data}")
+
+
 
 def main():
     global BIN

@@ -191,6 +191,7 @@ fn App.saved_text(mut m: App, b: u64, t: u64, move text: str, move hash: str, fo
     ed.clean = move text
     ed.hash = move hash
     m.benches[b].tabs[t].ed = .Some(move ed)
+    m.refresh_svg_preview(b, t)
     m.dirty = true
 }
 

@@ -1,0 +1,63 @@
+namespace core
+
+test "media kind detection" {
+    assert media_kind_for("photo.webp") == .Some(.Image)
+    assert media_kind_for("Assets/HERO.PNG") == .Some(.Image)
+    assert media_kind_for("icon.ico") == .Some(.Image)
+    assert media_kind_for("tick-v2.svg") == .Some(.Svg)
+    assert media_kind_for("Adneto API Document (1).pdf") == .Some(.Pdf)
+    assert media_kind_for("README.md") == .None
+    assert media_kind_for("src/app.ts") == .None
+}
+
+test "decode png and webp roundtrip" {
+    let pixels: Vec<u8> = []
+    for _ in 0u64..(4u64 * 4u64) {
+        pixels.push(0x3Fu8); pixels.push(0xB9u8); pixels.push(0x50u8); pixels.push(0xFFu8)
+    }
+    let src = image.Image { w: 4u32, h: 4u32, pixels }
+    let png = image.png_encode(src)?
+    assert png.len() > 16u64
+    let a = decode_image_bytes(png.view_of(), "test.png")
+    assert a.kind == .Image
+    assert a.format == "PNG"
+    assert a.orig_w == 4u32 && a.orig_h == 4u32
+    assert a.rgba.len() == 64u64
+    assert a.rgba[0u64] == 0x3Fu8 && a.rgba[1u64] == 0xB9u8 && a.rgba[2u64] == 0x50u8
+
+    let webp = image.webp_encode(src)?
+    assert webp.len() > 16u64
+    let b = decode_image_bytes(webp.view_of(), "pic.webp")
+    assert b.kind == .Image
+    assert b.format == "WebP"
+    assert b.orig_w == 4u32 && b.orig_h == 4u32
+    assert b.rgba.len() == 64u64
+    assert b.rgba[0u64] == 0x3Fu8 && b.rgba[1u64] == 0xB9u8 && b.rgba[2u64] == 0x50u8
+}
+
+test "svg rasterizes shapes and paths" {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\" width=\"100\" height=\"100\"><rect x=\"10\" y=\"10\" width=\"80\" height=\"80\" rx=\"8\" fill=\"#3FB950\"/><circle cx=\"50\" cy=\"50\" r=\"20\" fill=\"#FFFFFF\"/><path d=\"M20 50 L45 70 L80 30\" fill=\"none\" stroke=\"#007ACC\" stroke-width=\"6\"/></svg>"
+    let ras = render_svg(svg, 256u32)
+    assert ras.orig_w == 100u32 && ras.orig_h == 100u32
+    assert ras.w == 256u32 && ras.h == 256u32
+    assert ras.rgba.len() == 256u64 * 256u64 * 4u64
+    // Top-left corner (0,0) outside rect should remain transparent.
+    assert ras.rgba[3u64] == 0u8
+    // Center (128,128) hits the white circle / blue stroke -> opaque.
+    let mid = (128u64 * 256u64 + 128u64) * 4u64
+    assert ras.rgba[mid + 3u64] == 255u8
+    // Point inside green rect outside circle (50, 50) -> green.
+    let gr = (50u64 * 256u64 + 50u64) * 4u64
+    assert ras.rgba[gr + 1u64] > 150u8 && ras.rgba[gr + 3u64] == 255u8
+
+    // Multi-byte UTF-8 right after '<' tag must never panic on comment check.
+    let utf_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><a>é</a></svg>"
+    let ras2 = render_svg(utf_svg, 64u32)
+    assert ras2.w == 64u32 && ras2.h == 64u32
+}
+
+test "pdf page count ignores pages node" {
+    let sample = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R >> endobj\n4 0 obj << /Type /Page /Parent 2 0 R >> endobj\n%%EOF\n"
+    let b: [u8] = sample
+    assert count_pdf_pages(b) == 2u32
+}

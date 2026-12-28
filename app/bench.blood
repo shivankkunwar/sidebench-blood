@@ -19,6 +19,7 @@ pub struct Tab {
     /// Counts loads, so a slow old answer cannot replace a newer one.
     gen: u32
     ed: Option<Ed>
+    media: Option<Media>
 }
 
 pub struct Bench { id: u32, tabs: Vec<Tab>, active: u32 }
@@ -99,7 +100,7 @@ pub fn App.open_tab(mut m: App, path: str, mode: Mode, pin: bool, line: u32) {
     }
     let uid = m.next_tab
     m.next_tab += 1u32
-    m.add_tab(Tab { uid, path: path.clone(), mode, preview: !pin, dirty: false, line, hash: "", parent: "", gen: 0u32, ed: .None })
+    m.add_tab(Tab { uid, path: path.clone(), mode, preview: !pin, dirty: false, line, hash: "", parent: "", gen: 0u32, ed: .None, media: .None })
 }
 
 /// One file of a commit against the commit's first parent.
@@ -108,7 +109,7 @@ pub fn App.open_commit_file(mut m: App, hash: str, parent: str, path: str) {
     for t in m.benches[b].tabs { if t.mode == .Commit && t.hash == hash && t.path == path { m.show_tab(t.uid); return } }
     let uid = m.next_tab
     m.next_tab += 1u32
-    m.add_tab(Tab { uid, path: path.clone(), mode: .Commit, preview: true, dirty: false, line: 0u32, hash: hash.clone(), parent: parent.clone(), gen: 0u32, ed: .None })
+    m.add_tab(Tab { uid, path: path.clone(), mode: .Commit, preview: true, dirty: false, line: 0u32, hash: hash.clone(), parent: parent.clone(), gen: 0u32, ed: .None, media: .None })
 }
 
 /// Put a tab on screen and bring its text up to date.
@@ -135,8 +136,9 @@ pub fn App.load_tab(mut m: App) {
         m.benches[b].tabs[t].gen += 1u32
         let gen = m.benches[b].tabs[t].gen
         let rel = m.benches[b].tabs[t].path.clone()
+        let cur_page = match m.benches[b].tabs[t].media { .Some(med) => med.page, .None => 1u32 }
         let job = match m.benches[b].tabs[t].mode {
-            .File => core.Job.Open { rel: rel.clone() },
+            .File => if core.media_kind_for(rel) is .Some(_) { core.Job.OpenMedia { rel: rel.clone(), page: cur_page } } else { core.Job.Open { rel: rel.clone() } },
             .Diff => core.Job.DiffPair { left: .Some(":./${rel}"), right: .None, rel: rel.clone() },
             .Staged => core.Job.DiffPair { left: .Some("HEAD:./${rel}"), right: .Some(":./${rel}"), rel: rel.clone() },
             .Commit => {
@@ -157,6 +159,7 @@ fn App.on_loaded(mut m: App, sid: u32, uid: u32, gen: u32, move done: core.Done)
     if done is .Failed(why) { m.say("Open failed: ${why}"); return }
     match move done {
         .Opened(doc) => m.put_text(b, t, .None, .Some(move doc), ""),
+        .OpenedMedia(asset) => m.put_media(b, t, move asset),
         .Pair { left, right, doc } => m.put_text(b, t, .Some(left ?? ""), move doc, right ?? ""),
         _ => {}
     }
@@ -393,7 +396,7 @@ fn view_editor_column(m: App, mut f: Frame, r: ui.Rect) {
         from += cut + 1u64
     }
     f.unclip()
-    view_editor(m, mut f, m.code_area())
+    if m.tab_shows_media() { view_media(m, mut f, m.code_area()) } else { view_editor(m, mut f, m.code_area()) }
 }
 
 /// The part of the window the code itself fills: below tabs, path and the conflict bar.
@@ -410,6 +413,10 @@ fn view_tools(m: App, mut f: Frame, r: ui.Rect, mode: Option<Mode>) -> f32 {
     let y = r.y + 4.0
     let _ = f.icon_button(x, y, 26.0, IC_TERMINAL, "Toggle Terminal (${hint(m, "J")})", .Drawer, m.drawer)
     let .Some(k) = mode else { return x }
+    if m.tab_shows_media() { return x }
+    if m.tab_is_svg_code() {
+        x -= media_pill(mut f, x - 4.0, y + 2.0, "Preview", "View rendered SVG", .Media(.ToggleCode), false) + 6.0
+    }
     x -= 30.0
     let _ = f.icon_button(x, y, 26.0, IC_MAP, "Toggle Minimap", .Ed(.Minimap), m.ed_view.minimap)
     if k == .File { return x }

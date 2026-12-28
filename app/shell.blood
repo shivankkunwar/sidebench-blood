@@ -16,6 +16,8 @@ pub fn on_mac() -> bool { std.os.target_os() == 1u8 }
 
 pub fn default_shell() -> Launch needs { std.sys.Env, std.sys.Fs } {
     let l = Launch { program: "", args: Vec.new<str>(), env: Vec.new<(str, str)>() }
+    l.env.push(("TERM_PROGRAM", "Sidebench"))
+    l.env.push(("TERM_PROGRAM_VERSION", VERSION.clone()))
     if on_windows() {
         l.program = if on_path("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" }
         for a in ["-NoLogo", "-NoExit", "-Command", PWSH_HOOK] { l.args.push(a.clone()) }
